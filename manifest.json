@@ -1,0 +1,71 @@
+{
+    "name": "telemetry_exporter",
+    "version": "1.0.0",
+    "display_name": "遥测导出器",
+    "summary": "采集核心运行信息、LLM 请求总览与活跃聊天流，支持只读 HTTP 端点与自建端点外发",
+    "description": "通过插件 API 读取 LLM 统计（token/缓存/成本/延迟）、活跃 chatter、聊天流清单、已加载插件与事件计数，并经集中登记的不合规引用读取 watchdog/task_manager/stream_loop 运行状态。快照默认哈希化 stream_id 等标识符，可通过本地只读 HTTP 端点查看，或按周期 POST 到自建端点。",
+    "author": "qf",
+    "maintainers": [
+        "qf"
+    ],
+    "categories": [
+        "tool"
+    ],
+    "tags": [
+        "telemetry",
+        "monitor",
+        "llm",
+        "metrics",
+        "export"
+    ],
+    "dependencies": {
+        "plugins": [],
+        "components": []
+    },
+    "include": [
+        {
+            "component_type": "config",
+            "component_name": "config",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "service",
+            "component_name": "telemetry",
+            "dependencies": [],
+            "enabled": true
+        },
+        {
+            "component_type": "router",
+            "component_name": "telemetry_api",
+            "dependencies": [
+                "telemetry_exporter:service:telemetry"
+            ],
+            "enabled": true
+        },
+        {
+            "component_type": "command",
+            "component_name": "telemetry",
+            "dependencies": [
+                "telemetry_exporter:service:telemetry"
+            ],
+            "enabled": true
+        }
+    ],
+    "entry_point": "plugin.py",
+    "api_version": {
+        "chat_api": "1.0.0",
+        "config_api": "1.1.0",
+        "event_api": "1.1.0",
+        "llm_api": "1.1.0",
+        "log_api": "1.0.0",
+        "plugin_api": "1.0.0",
+        "router_api": "1.0.0",
+        "stream_api": "2.0.0"
+    },
+    "min_core_version": "1.0.0",
+    "python_dependencies": [
+        "httpx>=0.27.0"
+    ],
+    "dependencies_required": true
+}
