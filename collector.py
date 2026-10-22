@@ -33,6 +33,7 @@ from src.app.plugin_system.api.log_api import get_logger
 
 from . import compat
 from .compliance import CompatRegistry, manifest_report
+from .delta_collector import DeltaCollector
 from .log_counter import LogCounterSubscriber
 from .masker import IdentifierMasker
 
@@ -143,6 +144,7 @@ class TelemetryCollector:
         source_timeout: float = 5.0,
         recent_limit: int = 0,
         log_subscriber: LogCounterSubscriber | None = None,
+        delta_collector: DeltaCollector | None = None,
     ) -> None:
         """初始化采集器。
 
@@ -151,12 +153,14 @@ class TelemetryCollector:
             source_timeout: 单个数据源超时秒数
             recent_limit: 近期 LLM 明细最大条数，0 表示不采集
             log_subscriber: 日志级别计数订阅器；留空表示不采集日志计数
+            delta_collector: 区间增量采集器；留空表示不采集增量段
         """
 
         self._masker = masker
         self._timeout = source_timeout
         self._recent_limit = recent_limit
         self._log_subscriber = log_subscriber
+        self._delta_collector = delta_collector
 
     async def collect_llm(self) -> dict[str, Any]:
         """采集 LLM 统计总览。
@@ -400,6 +404,26 @@ class TelemetryCollector:
             },
         }
 
+    async def collect_llm_delta(self) -> dict[str, Any]:
+        """采集区间增量段。
+
+        与 ``llm.summary`` 的滑动窗口读数不同，本段给出的是
+        **自上次采集以来的真实增量**（窗口之间不重叠），可安全跨报文求和。
+
+        Returns:
+            含 ``window_start`` / ``window_end`` / ``summary`` / ``by_model`` /
+            ``by_request_name`` 的字典；未启用或失败时标记为不可用
+        """
+
+        collector = self._delta_collector
+        if collector is None:
+            return _unavailable("delta collection disabled")
+        try:
+            return await collector.collect()
+        except Exception as exc:
+            logger.warning(f"增量采集失败，本段降级: {type(exc).__name__}: {exc}")
+            return _unavailable(exc)
+
     async def collect(self) -> dict[str, Any]:
         """执行一次完整采集并组装快照。
 
@@ -417,8 +441,9 @@ class TelemetryCollector:
         events_task = self.collect_events()
         recent_task = self.collect_llm_recent()
         logs_task = self.collect_logs(registry)
+        delta_task = self.collect_llm_delta()
 
-        llm, runtime, plugins, streams, events, recent, logs = await asyncio.gather(
+        llm, runtime, plugins, streams, events, recent, logs, delta = await asyncio.gather(
             llm_task,
             runtime_task,
             plugins_task,
@@ -426,10 +451,11 @@ class TelemetryCollector:
             events_task,
             recent_task,
             logs_task,
+            delta_task,
         )
 
         return {
-            "schema_version": "1.0.0",
+            "schema_version": "1.1.0",
             "collected_at": started,
             "duration_ms": round((time.time() - started) * 1000, 2),
             "instance": self.collect_instance(),
@@ -439,6 +465,7 @@ class TelemetryCollector:
             "streams": streams,
             "events": events,
             "logs": logs,
+            "llm_delta": delta,
             "compliance": {
                 **manifest_report(),
                 "runtime_availability": registry.report(),

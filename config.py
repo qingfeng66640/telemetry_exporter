@@ -54,6 +54,17 @@ class TelemetryExporterConfig(BaseConfig):
             description="采集近期 LLM 请求明细的最大条数，0 表示不采集明细",
         )
 
+        #: 是否采集区间增量段（``llm_delta``）。
+        #:
+        #: 与滑动窗口的 ``llm.summary`` 不同，本段给出的是**自上次采集以来的真实增量**，
+        #: 窗口之间不重叠，接收端可安全跨报文求和得到「区间净消耗」。
+        #:
+        #: 关闭时该段标记为不可用，不影响其余采集。
+        collect_llm_delta: bool = Field(
+            default=True,
+            description="是否采集区间增量段（llm_delta，累计区间内的真实增量）",
+        )
+
         #: 是否统计客户端 error / warning 日志条数。
         #:
         #: 通过订阅内核 logger 的 ``log_output`` 事件实现（见 ``log_counter.py``）。

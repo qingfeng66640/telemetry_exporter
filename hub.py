@@ -16,6 +16,7 @@ from typing import Any
 from src.app.plugin_system.api.log_api import get_logger
 
 from .collector import TelemetryCollector
+from .delta_collector import DeltaCollector
 from .config import TelemetryExporterConfig
 from .exporter import TelemetryExporter
 from .log_counter import LogCounterSubscriber
@@ -52,11 +53,19 @@ class TelemetryHub:
         self._log_subscriber = (
             LogCounterSubscriber() if config.collector.collect_log_counts else None
         )
+        # 区间增量采集器：维护"上次采集时刻"，每次对 (last, now) 区间做聚合。
+        # 与滑动窗口的 llm.summary 互不干扰。
+        self._delta_collector = (
+            DeltaCollector(masker=masker)
+            if config.collector.collect_llm_delta
+            else None
+        )
         self._collector = TelemetryCollector(
             masker=masker,
             source_timeout=config.collector.source_timeout_seconds,
             recent_limit=config.collector.recent_limit,
             log_subscriber=self._log_subscriber,
+            delta_collector=self._delta_collector,
         )
         self._registry = SnapshotRegistry(history_size=config.collector.history_size)
         self._scheduler = CollectorScheduler(

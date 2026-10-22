@@ -346,7 +346,7 @@ class TelemetryExporter:
 
             {
               "type": "telemetry.snapshot",
-              "schema": "1.0.0",
+              "schema": "1.1.0",
               "source": {"instance_id": "...", "agent": "..."},
               "sent_at": 1763234567.89,
               "dedup_key": "...",
@@ -375,7 +375,7 @@ class TelemetryExporter:
         return _json_safe(
             {
                 "type": "telemetry.snapshot",
-                "schema": "1.0.0",
+                "schema": "1.1.0",
                 "source": {
                     "instance_id": self._instance_id,
                     "agent": self._agent_name,

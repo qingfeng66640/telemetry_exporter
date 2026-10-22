@@ -161,6 +161,23 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
 #: 同样必须登记，��不能因为「没写 import」就假装合规。
 NON_COMPLIANT_SYMBOLS: tuple[NonCompliantReference, ...] = (
     NonCompliantReference(
+        key="llm.delta_queries",
+        module="src.kernel.llm.stats.collector",
+        symbol="get_by_time_range() / get_request_name_window_summary()",
+        reason=(
+            "采集区间增量需要按**显式时间范围**聚合 LLM 请求，"
+            "但插件 API 层（llm_api）只暴露了 6 个滑动窗口版函数，"
+            "没有提供带 start_ts/end_ts 的区间查询出口"
+        ),
+        planned_api=(
+            "llm_api 导出 get_llm_stats_by_time_range() 与 "
+            "get_llm_stats_by_model_time_range()，"
+            "或直接提供按区间的增量统计接口"
+        ),
+        location="plugins/telemetry_exporter/delta_collector.py",
+        import_module="src.kernel.llm",
+    ),
+    NonCompliantReference(
         key="logs.event_subscription",
         module="src.kernel.logger",
         symbol="LOG_OUTPUT_EVENT",
