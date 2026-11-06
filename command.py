@@ -55,6 +55,7 @@ class TelemetryCommand(BaseCommand):
             },
             "registry": hub.registry.stats(),
             "exporter": hub.exporter.status(),
+            "delivery": hub.delivery_status(),
             "http_prefix": hub.http_prefix,
         }
         return True, f"【遥测状态】\n{_dump(summary)}"
@@ -116,6 +117,10 @@ class TelemetryCommand(BaseCommand):
             return False, "遥测插件配置未加载成功，请检查 config/plugins/telemetry_exporter/config.toml"
 
         hub = get_hub()
+        if hub.v2_mode:
+            resumed = hub.resume_v2_credentials()
+            note = "已允许重试当前凭据" if resumed else "未恢复；fenced/未启动需人工处理"
+            return resumed, f"{note}\n{_dump(hub.delivery_status())}"
         was_paused = hub.exporter.paused
         hub.exporter.reset()
         note = "（此前处于熔断状态，已恢复外发）" if was_paused else "（此前未熔断）"

@@ -231,6 +231,18 @@ class TelemetryRouter(BaseRouter):
             hub = get_hub()
             if not hub.http_enabled:
                 raise HTTPException(status_code=404, detail="telemetry HTTP endpoints disabled")
+            if hub.v2_mode:
+                delivery = hub.delivery_status()
+                tasks = delivery.get("tasks", {})
+                running = delivery.get("running", False)
+                return {
+                    "ok": bool(running and tasks.get("seal") and tasks.get("upload")),
+                    "configured": True,
+                    "delivery_mode": "reliable_v2",
+                    "runtime_running": running,
+                    "heartbeat_running": delivery.get("heartbeat", {}).get("running", False),
+                    "snapshot_available": hub.registry.latest() is not None,
+                }
             scheduler = hub.scheduler
             # 直接给出"停滞"判定，而不是让接收方自己算时间戳差值：
             # 循环若因 BaseException 死亡，running 会变 False，但仅看 running
@@ -281,6 +293,7 @@ class TelemetryRouter(BaseRouter):
                 },
                 "registry": hub.registry.stats(),
                 "exporter": hub.exporter.status(),
+                "delivery": hub.delivery_status(),
                 "http_prefix": hub.http_prefix,
             }
 

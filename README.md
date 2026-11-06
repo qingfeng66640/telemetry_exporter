@@ -18,12 +18,35 @@
 > （`/snapshot`、`/health` 等）仅供**本地运维排查**，
 > 内网部署时通常应保持 `http_server.enabled = false`，不需要对外开放。
 
-- 版本：1.0.0
+- 插件版本（manifest）：1.0.0
+- legacy wire `schema` / 本地快照 `schema_version`：1.1.0（与插件版本、最低核心版本独立）
+- 可靠模式 `protocol`：`telemetry-batch/2`（不是把旧 schema 改为 2；插件 manifest 版本不变）
 - 组件签名：`telemetry_exporter:service:telemetry`、`telemetry_exporter:router:telemetry_api`、`telemetry_exporter:command:telemetry`
 - 最低核心版本：1.0.0
 - Python 依赖：`httpx>=0.27.0`
 
+## 模式与启用边界
+
+| 模式 | 投递与确认 | 默认行为 |
+|---|---|---|
+| `delivery.mode="legacy"` | 旧 `/ingest` 快照；任意 2xx 视为发送成功；实际尝试失败不重放 | 默认模式，`exporter.enabled=false`，不外发 |
+| `delivery.mode="reliable_v2"` | `/ingest/v2` 固定 300s 观察批次；SQLite Spool；仅匹配的整批 `stored` / `already_stored` 回执确认 | 必须显式选择，并开启外发、配置 `delivery.server_url` 与有效单头凭据 |
+
+两种发送路径互斥，v2 不降级到 v1。可靠模式已完成本机隔离的双端联合检查，
+**不表示已经部署、发布或完成生产环境验收**。v2 的 `model_id` 保留真实值。
+本项目所说的“发起服务/调用功能”以 WebUI 同源的 **`request_name`（请求名称）**为准：
+该字段已随逐请求明细采集、上报、持久化并在受权管理面展示；动态部分仍遵循脱敏规则。
+`origin_plugin` / `origin_service` / `origin_component` 是另一组精确组件归属字段，
+当前为 `null`、`attribution_status="unknown"`；不从请求名猜测，也不将它们列为本次请求名称需求的缺口。
+
+插件目录为 `plugins/telemetry_exporter/`，沿用框架插件加载方式和上述依赖；
+配置生成于 `config/plugins/telemetry_exporter/config.toml`。改配置后需重载插件或重启。
+启用/迁移、Spool 与密钥保护、异常恢复详见 [`docs/RECEIVER_GUIDE.md` §12](docs/RECEIVER_GUIDE.md#12-可靠模式telemetry-batch2)。
+
 ## 采集内容
+
+下表描述本地快照与 legacy 外发；v2 的完整逐请求明细、聚合与安全快照是独立的批次 payload，
+不是复用 legacy `llm_delta`。v2 会关闭旧 delta 采集和近期快照明细，保留本地运维快照能力。
 
 | 段 | 内容 | 来源 |
 |---|---|---|
@@ -33,6 +56,7 @@
 | `llm.by_stream` | 按聊天流聚合 | `llm_api`（合规） |
 | `llm.cache_hit_rate` | 全局缓存命中率 | `llm_api`（合规） |
 | `llm.recent` | 近期请求明细（**默认关闭**，白名单裁剪） | `llm_api`（合规） |
+| `llm_delta` | 已入库记录 ID 水位产生的观测增量（**默认开启**）；迟到写入归下一观测，初次/重载回扫标记 `partial=true` | `src.kernel.llm`（已登记） |
 | `streams.running` | **活跃聊天流数量**（当前持有驱动循环的流） | `src.core...stream_loop_manager`（已登记） |
 | `streams.bound_chatters` | 曾绑定 chatter 的流（**只增不减**，非活跃度） | `chat_api`（合规） |
 | `streams.known_streams` | 本进程内存流表大小 | `stream_api`（合规） |
@@ -45,11 +69,19 @@
 任何单个数据源失败都只影响它自己那一段，该段输出
 `{"available": false, "reason": "..."}`，不会导致整次采集失败。
 
-> **`logs` 段的口径**：是**自插件加载以来的累计条数**，只增不减，
-> 衡量"历史上出现过多少条 error/warning"，**不代表**此刻还有多少问题
-> 未解决。接收方不能把它当瞬时活跃度，也不能跨报文做差分
-> （本链路 at-most-once 且有缺口）。
-> 段内**只有条数**，不含任何日志消息、logger 名或元数据。
+> **legacy 三种计数口径不能混用**：`llm.summary` 是滑动窗口，不能跨报文累加；
+> 非 partial 的 `llm_delta` 在去重、区间无重叠与覆盖校验后，可累加计数/token/成本，
+> 但丢失的推送不会补发，**不是可靠计费或精确账单保证**。首次/重载回扫
+> 默认 5 小时的 `partial=true` 数据只作原始可见性，不与正常段相加。
+>
+> **`logs` 段**是自插件加载以来、当前进程已观测到的累计条数，
+> 不代表当前未解决问题数。同一计数生命周期（epoch）内可做**已观测增量**差分，
+> 但漏报、重启、无基线会使区间值低估，不能直接当作区间真实总数。
+> 段内只有条数，不含日志消息、logger 名或元数据。
+> 框架日志事件为异步广播；强制退出或未排空任务即关闭事件循环时，末尾回调可能未执行，
+> 并出现 `safe_execute was never awaited` 警告。停止订阅不等于排空框架已创建的事件任务，
+> 不能承诺退出瞬间的末尾日志计数完整；正常源超时与取消仍按独立降级处理。
+> 接收口径见 [`docs/RECEIVER_GUIDE.md` §2](docs/RECEIVER_GUIDE.md)。
 
 ## 使用
 
@@ -57,10 +89,10 @@
 
 | 命令 | 说明 | 权限 |
 |---|---|---|
-| `/telemetry` | 输出调度器、注册表、外发器状态摘要 | OPERATOR |
-| `/telemetry collect` | 立即执行一次采集并打印摘要 | OPERATOR |
+| `/telemetry` | 输出调度器、注册表、外发器与 delivery 状态摘要 | OPERATOR |
+| `/telemetry collect` | 采集本地快照并打印摘要；v2 运行时同时等待可靠明细采集，不强制封窗或立即上传 | OPERATOR |
 | `/telemetry compliance` | 打印不合规引用清单 | OPERATOR |
-| `/telemetry reset-exporter` | 清除外发熔断与退避状态 | OPERATOR |
+| `/telemetry reset-exporter` | legacy 清熔断/退避；v2 仅人工重试已加载凭据，不解除 fencing/HELD | OPERATOR |
 
 ### HTTP 端点（只读）
 
@@ -73,7 +105,7 @@
 | `GET /telemetry/history` | 保留的历史快照 | 有 |
 | `GET /telemetry/compliance` | 不合规引用清单 | 有 |
 | `GET /telemetry/status` | 详细运行状态（含外发器状态与错误） | 有 |
-| `GET /telemetry/health` | 最小存活探针（含调度器心跳） | **无**（探针需要免鉴权） |
+| `GET /telemetry/health` | 最小本地存活探针（legacy 调度器；v2 运行任务，不证明远端 alive/ACK） | **无**（探针需要免鉴权） |
 
 > `http_server.enabled = false` 时以上端点**全部返回 404**。
 >
@@ -103,6 +135,11 @@
 
 `/reload telemetry_exporter` 之后端点仍可用，配置仍生效。
 
+**已知非阻断限制**：框架冷启动随后全量挂载 Router 时，会因本插件已补挂而记录一次
+`Router 已挂载: telemetry_exporter:router:telemetry_api` ERROR。本地端点和主动推送仍可用，
+不会创建第二个 Mount，但这条日志会使 `logs.error` 增加 1，可能触发未区分启动阶段的告警。
+当前框架 API 未暴露可靠的启动阶段标志；本插件不猜测状态，也不修改核心代码来隐藏它。
+
 ### 供其他插件调用
 
 ```python
@@ -125,6 +162,7 @@ interval_seconds = 60.0        # 定时采集周期，0 表示禁用
 source_timeout_seconds = 5.0  # 单数据源超时
 history_size = 60              # 保留的历史快照数
 recent_limit = 0               # 近期明细条数，0 表示不采集（默认）
+collect_llm_delta = true        # 显式区间增量；初次/重载回扫为 partial
 
 [privacy]
 hash_identifiers = true        # 哈希化 stream_id 等标识符
@@ -149,7 +187,52 @@ max_consecutive_failures = 5   # 连续失败多少次后熔断
 auth_headers = {}              # 例如 { Authorization = "Bearer ..." }
 ```
 
-### 隐私默认值
+### 接入 Omphalos（legacy 生产路径）
+
+- 目标为 Omphalos 的 `POST /ingest`，使用 `X-Api-Key`。在服务端管理后台
+  生成独立 client key；明文只返回一次，安全粘贴到 `exporter.auth_token`。
+- client 归属由 **key** 决定，不信任报文 `instance_id` 作为授权身份；
+  `instance_id` 仍应配置为稳定、无敏感信息的实例标识。
+- 使用 TLS，关闭不需要的插件本地 HTTP（`http_server.enabled=false`）。
+  不要上传真实配置、`docs/client-config` 导出物或任何 keys。
+- Omphalos 对业务拒绝/格式异常也返回 **202**，以免触发插件永久熔断。
+  **202 不代表持久化**：验收须检查服务端队列 errors/drop、快照 count/last_seen
+  及查询真实值。`demo_receiver` 的 401/400 是演示策略，不是生产参考。
+- 默认采集 60s、推送 300s；未尝试的 delta 可合并到实际推送，实际尝试失败仍
+  丢弃不重放。间隔、stale 阈值和完整上线清单见
+  [`docs/RECEIVER_GUIDE.md`](docs/RECEIVER_GUIDE.md)。
+
+### 启用可靠模式（需支持 telemetry-batch/2 的接收端）
+
+以下只用占位配置，不会自动迁移旧历史或改写已有配置：
+
+```toml
+[delivery]
+mode = "reliable_v2"
+server_url = "https://telemetry.example.com"  # origin/代理前缀，不附加 /ingest
+
+[exporter]
+enabled = true
+auth_header_name = "X-Api-Key"
+auth_token = "PASTE_CLIENT_KEY_HERE"
+```
+
+默认运行数据在 `data/telemetry_exporter/outbox.sqlite3`；Spool 用 WAL + FULL 和进程排他锁，
+保留未 ACK 批并持久重试。默认 512 MiB 预算、16 MiB 回执保留空间，超限保持数据、背压并需告警。
+数据库及 WAL/SHM、锁文件和备份含私有 owner token/真实模型数据，应限制访问（Windows 需落实 ACL）。
+**不要删库、换路径或自动换 writer 来绕过故障**；先停写、核对未 ACK/待应用批并人工处理迁移。
+首次以当前源水位作基线；源 ID 倒退只标 `reset_required`，不自动换 source epoch。
+
+默认独立 nonce 心跳每 30s 一次、TTL 120s，不依赖源查询或批次应用；
+它不入队、不重放旧样本。stored 不等 applied：B 可先 stored 后等待 A。
+凭据暂停、fencing、HELD 和容量状态看 `delivery`，不要用旧 `exporter.active` 代替。
+详见 [参数表](docs/PARAMETERS.md#8-delivery-显式可靠模式) 与 [接收/恢复契约](docs/RECEIVER_GUIDE.md#12-可靠模式telemetry-batch2)。
+
+### 隐私默认值（本地快照与 legacy）
+
+以下旧隐私选项不意味着 v2 明细中的模型 ID 会哈希化。v2 保留真实模型标识，
+当前供应商与精确组件来源未知则 null/unknown；这不影响已有 `request_name` 用于展示调用功能。
+v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐条请求查询必须鉴权。
 
 - `hash_identifiers = true`：`stream_id` 以 `h_<16位sha256>` 输出，同一运行内稳定可比对，
   不可反推原始值。未配置 `hash_salt` 时使用进程内随机盐，**跨重启不可比对**。
@@ -179,7 +262,7 @@ auth_headers = {}              # 例如 { Authorization = "Bearer ..." }
 
 ## 限制
 
-1. **本插件含不合规引用**（watchdog / task_manager / stream_loop 统计），
+1. **本插件含不合规引用**（含 watchdog / task_manager / stream_loop 统计和 LLM 区间查询），
    因为框架尚未提供对应的插件 API。完整清单与补齐方案见 [COMPLIANCE.md](COMPLIANCE.md)。
    严禁为消除它们而修改 `src/`。
 2. 通用遥测事件（`src/kernel/telemetry/`）**无法**被插件读取——框架未提供 `telemetry_api`。
@@ -190,7 +273,7 @@ auth_headers = {}              # 例如 { Authorization = "Bearer ..." }
 5. 端点默认**无鉴权**（除非核心配了 `api_keys` 或显式 `require_auth=true`）。
    若需对外暴露，建议：配置 `core.toml` 的 `[http_router].api_keys`，
    并把 `http_router_host` 保持为 `127.0.0.1`，用反向代理做 TLS 与访问控制。
-6. **外发熔断不会自动恢复**：连续失败达 `max_consecutive_failures` 后暂停，
+6. **legacy 外发熔断不会自动恢复**：连续失败达 `max_consecutive_failures` 后暂停，
    修复端点后执行 `/telemetry reset-exporter` 或重载插件。
    插件配置热重载**不会**自动清除熔断状态（Hub 单例不因配置变更重建）。
 7. **历史快照占用内存**：`history_size` 与 `recent_limit` 相互放大，
@@ -207,7 +290,7 @@ auth_headers = {}              # 例如 { Authorization = "Bearer ..." }
 10. **并发采集会被合并（single-flight）**：同时到达的多个采集请求只触发一次真实
     采集与一次入库，其余复用同一快照对象。插件卸载会取消在途采集，
     且卸载后不再外发。
-11. **外发节流与退避会互相掩盖**：失败重试的门限是
+11. **legacy 外发节流与退避会互相掩盖**：失败重试的门限是
     `max(exporter.interval_seconds, 退避时长)`。默认配置下
     `interval_seconds=300` 大于首次退避（10s），所以**指数退避阶梯实际不可观测**，
     熔断触发时间约 5×300s ≈ 25 分钟而非 ~5 分钟。想要快速熔断请把
@@ -230,12 +313,3 @@ auth_headers = {}              # 例如 { Authorization = "Bearer ..." }
 | LLM token/缓存/成本 | 无 | 有 |
 | 活跃流 | 事件累计推断 | `chat_api` 实时注册表 |
 | 用途 | 多 agent 可视化页面 | 运行状况观测与外发 |
-
-## legacy 增量投递的修正边界
-
-- `llm_delta` 按已提交记录 ID 水位读取新增统计；请求时间相同或迟到写入不因时间筛选丢失。
-- 初次与重载回扫为 `partial=true`，只作诊断；正常段仍是观测区间，不是发生时间账单。
-- 节流、退避、熔断和在途跳过不消费未尝试增量，合并缓冲有界；实际 HTTP 尝试开始后消费，失败不重放。
-- 模型与请求名分组沿用脱敏，缓存命中／未命中计数一并保留；未知与截断不可当成零。
-- 日志订阅自检与增量源均受 `source_timeout_seconds` 限制；超时或取消不推进源水位。
-- 这不是持久可靠补传；滑动窗口不跨报文累加，partial 或有覆盖缺口的区间不能宣称精确计费。

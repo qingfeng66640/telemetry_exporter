@@ -98,7 +98,8 @@ class TelemetryExporterPlugin(BasePlugin):
         logger.info(
             f"遥测插件就绪 http_prefix={hub.http_prefix} "
             f"collect_interval={hub.scheduler.interval}s "
-            f"exporter_active={hub.exporter.active}"
+            f"delivery_mode={'reliable_v2' if hub.v2_mode else 'legacy'} "
+            f"exporter_active={hub.exporter.active and not hub.v2_mode}"
         )
 
     async def _remount_routers(self) -> None:

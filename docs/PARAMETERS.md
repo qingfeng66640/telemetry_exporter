@@ -23,12 +23,16 @@ config/plugins/telemetry_exporter/config.toml
 
 | 配置段 | 生效时机 |
 |---|---|
-| `[collector]` / `[privacy]` / `[exporter]` | **下次插件加载**（`/reload telemetry_exporter` 或重启） |
+| `[collector]` / `[privacy]` / `[exporter]` / `[delivery]` | **下次插件加载**（`/reload telemetry_exporter` 或重启） |
 | `[http_server].enabled` / `prefix` / `cors_origins` | **下次插件加载**——这些值在 Router 构造期被烘焙进 FastAPI 挂载路径 |
 | `[http_server].require_auth` | **下次插件加载**——FastAPI 的 `dependencies` 是注册期静态的，无法按请求切换 |
 
 > ⚠️ **配置热重载不会重建 Hub 单例**。修改配置后必须 `/reload`
-> 或重启，否则改动不生效（且熔断状态不会被清除）。
+> 或重启，否则改动不生效。legacy 熔断与 v2 凭据暂停/HELD 的恢复不同，不能靠改配置自动清除。
+
+默认保留 legacy 模式且 HTTP 外发关闭。§2–§7 保留旧快照/外发规则，
+可靠模式的完整参数、与旧配置的差异及启用示例见 §8；旧的任意 2xx 成功、失败不重放、
+多鉴权头和熔断规则**不适用于 reliable_v2**。
 
 ### 1.3 类型约定
 
@@ -64,6 +68,7 @@ interval_seconds = 60.0
 source_timeout_seconds = 5.0
 history_size = 60
 recent_limit = 0
+collect_llm_delta = true
 collect_log_counts = true
 ```
 
@@ -81,8 +86,9 @@ collect_log_counts = true
 
 **副作用与注意事项**
 
-- 每次采集会发出 6 路聚合查询（含 `by_stream` / `by_request_name`，
-  两者由框架 SQL 返回且**无行数上限**）。
+- 每次采集读取 LLM 滑动窗口聚合（含 `by_stream` / `by_request_name`，
+  两者由框架 SQL 返回且**无行数上限**）；默认开启的 `collect_llm_delta`
+  另执行显式区间查询。近期明细查询是否执行由明细条数配置决定（见下方专节）。
 - 实际触发频率受单次采集耗时限制：`await collect()` 是串行的，
   配 `0.001` 不会产生 1000 次/秒，但会持续压库。
   **建议不低于 5 秒**。
@@ -98,8 +104,10 @@ collect_log_counts = true
 | 默认 | `5.0` |
 | 范围 | `0.1` – `120.0` |
 
-**语义**：采集过程中每个数据源的等待上限。超时则该段降级为
+**语义**：采集过程中每个数据源的等待上限，包含日志订阅自检与
+`llm_delta` 区间采集。超时则该段降级为
 `{"available": false, "reason": "timeout after Ns"}`，**其余段不受影响**。
+这不是整次采集的总耗时上限。
 
 > ⚠️ **约束的是墙钟时间，不是数据库实际工作量**。框架的 LLM 统计走
 > `run_in_executor`（SQLite），`asyncio.wait_for` 超时只会取消等待方，
@@ -118,7 +126,7 @@ collect_log_counts = true
 
 **内存估算**（本机实测，Python 3.11，含对象开销而非仅 JSON 字节）：
 
-| `history_size` | `recent_limit` | `by_stream` 行数 | 单条快照 | 历史总量 |
+| `history_size` | recent_limit | `by_stream` 行数 | 单条快照 | 历史总量 |
 |---|---|---|---|---|
 | 60（默认） | 0（默认） | 50 | ~35 KB | ~2 MB |
 | 1000 | 200 | 50 | ~67 KB（JSON） | **~66 MB** |
@@ -144,6 +152,27 @@ collect_log_counts = true
 > 该接口底层是 `SELECT * FROM llm_requests`，字段随 schema 演进漂移。
 > 插件对结果采用**显式白名单**裁剪（见 `API.md` §3.3.6），
 > 未列入白名单的列一律丢弃。开启后单条快照体积显著增大。
+
+### `collect_llm_delta` — 显式区间 LLM 增量
+
+| 项 | 值 |
+|---|---|
+| 类型 | `bool` |
+| 默认 | `true` |
+
+**语义**：开启时采集 `llm_delta` 段，包含区间摘要、按模型与
+`request_name` 聚合；关闭时返回
+`{"available": false, "reason": "delta collection disabled"}`，不影响 `llm` 窗口统计。
+
+- `window_start/end` 表示观测区间。记录按已提交 ID 水位读取，不按请求 timestamp 切分；
+  迟到写入计入下一次观测，`semantic=committed_records_since_observation`，不是请求发生时间账单。
+- 查询按固定 ID 上界分页，失败/取消不推进水位；未读记录被清理导致 ID 缺口时标记 partial。
+- 首次加载或重载后回扫框架统计窗口（默认 5 小时），标记 `partial=true`。
+  这只用于原始可见性，**不得并入精确区间净消耗，也不得与正常段相加**。
+- 采集间隔与外发间隔是两回事；外发可携带多个未尝试采集区间合并后的增量。
+  实际尝试失败仍丢弃、不重放，不能据此保证完整账单。
+- 这会增加显式区间查询负载，相关内部引用见 `COMPLIANCE.md` 第 9 条。
+  字段与累加条件见 [`API.md` §3.10](API.md#310-llm_delta显式区间增量)。
 
 ### `collect_log_counts` — 统计 error/warning 日志条数
 
@@ -403,8 +432,9 @@ auth_headers = {}
 与 [`auth_token`](#auth_token--鉴权令牌) 配合使用，发送
 `<auth_header_name>: <auth_token>`。
 
-> 接收端 demo 默认也用 `X-Api-Key`，两边一致即可直接联通。
-> 若接收端换了头名，这里必须同步改，否则每次推送都会 401 并最终熔断。
+> Omphalos 默认使用 `X-Api-Key`，两边必须一致。
+> 错误凭据不会认领 client 或入库；Omphalos 的业务拒绝仍返回 202，
+> 需查服务端错误指标。`demo_receiver` 则返回 401，会推进客户端退避/熔断。
 
 ### `auth_token` — 鉴权令牌
 
@@ -414,7 +444,9 @@ auth_headers = {}
 | 默认 | `""`（留空） |
 | 随报文位置 | HTTP 请求头（不进快照） |
 
-插件发送的鉴权令牌值。
+插件发送的鉴权令牌值。生产接入时，在 Omphalos 管理后台为该 client 生成
+独立 key；明文只返回一次，将它安全粘贴到此项。client 归属由 key 决定，
+不是由 `instance_id` 或其他报文字段决定。
 
 > ⚠️ **明文存储**在 `config.toml` 里。该文件及其备份、版本库都应按机密文件对待。
 >
@@ -430,9 +462,9 @@ auth_headers = {}
 > 请对 `auth_header_name` 与 `auth_token`（以及 `auth_headers` 的键和值）都只用 ASCII。
 > 头名还必须是合法的 HTTP token（不能含空格、冒号等）。
 >
-> ⚠️ **留空 = 不发送任何鉴权头**。此时接收端**必须也不校验**，
-> 否则每次推送都 401，连续 5 次即熔断，且熔断不会自动恢复
-> （需 `/telemetry reset-exporter` 或重载插件）。
+> ⚠️ **留空 = 不添加该单头令牌**（`auth_headers` 仍可独立提供凭据）。
+> 生产环境不能为迁就空令牌而关闭服务端鉴权。没有有效 key 的 Omphalos 请求
+> 即使收到 202 也不会业务入库；demo 的 401 则会推进客户端退避/熔断。
 
 **与 `auth_headers` 的关系**：两者都会发送；**同名时以 `auth_headers` 为准**
 （`auth_headers` 是更细粒度的覆盖入口）。
@@ -484,6 +516,11 @@ X-Api-Key = "your-key"
 | 范围 | `0.0` – `86400.0` |
 
 **语义**：两次**发起的请求**之间的最小间隔。`0.0` = 不节流（每次采集都发）。
+
+默认采集 60 秒、外发 300 秒时，尚未实际尝试的 `llm_delta` 需保留并合并到
+实际推送中，不能因节流跳过就丢掉这些采集区间。外发的 delta 因此可能不同于
+本地单次采集快照。**实际尝试失败仍丢弃、不重放**，没有持久化补发队列，
+仍不能保证完整区间或精确账单；`partial` 与区间覆盖规则见 `API.md` §3.10。
 
 > ⚠️ **与退避会互相掩盖**：失败重试的门限是
 > `max(interval_seconds, 退避时长)`。默认 `300.0 ≥ 10`（首次退避），
@@ -586,6 +623,7 @@ interval_seconds = 60.0
 source_timeout_seconds = 5.0
 history_size = 60
 recent_limit = 0
+collect_llm_delta = true
 collect_log_counts = true
 
 [privacy]
@@ -613,51 +651,54 @@ auth_token = ""
 auth_headers = {}
 ```
 
-### 6.2 对外暴露 + 外发到自建端点
+### 6.2 legacy 生产接入 Omphalos（仅外发，关闭本地 HTTP）
 
 ```toml
 [collector]
-interval_seconds = 30.0
-history_size = 120
-recent_limit = 20            # 开启明细（白名单裁剪）
+interval_seconds = 60.0
+source_timeout_seconds = 5.0
+history_size = 60
+recent_limit = 0
+collect_llm_delta = true
+collect_log_counts = true
 
 [privacy]
 hash_identifiers = true
-hash_salt = "my-stable-salt" # 跨重启可关联 —— 请自行评估风险
-expose_model_identity = false # 保持关闭：api_provider 实为 base_url
+hash_salt = ""                 # 跨重启关联哈希需另行评估固定盐风险
+expose_model_identity = false
 
 [http_server]
-enabled = true
-prefix = "/telemetry"
-cors_origins = ["http://localhost:5173"]
-allow_on_demand = false       # 禁止外部触发采集，只允许轮询 /snapshot
-require_auth = true           # 前提：core.toml 已配 [http_router].api_keys
+enabled = false
 
 [exporter]
 enabled = true
-endpoint = "https://telemetry.internal.example/v1/ingest"
-interval_seconds = 10.0       # 调小，让退避阶梯可观测、熔断更快
+endpoint = "https://telemetry.example.com/ingest"
+interval_seconds = 300.0
 timeout_seconds = 10.0
 backoff_factor = 2.0
-max_backoff_seconds = 600.0
-max_consecutive_failures = 3
+max_backoff_seconds = 3600.0
+max_consecutive_failures = 5
 auth_header_name = "X-Api-Key"
-auth_token = "接收端 gen-key 生成的 key"
-
-# 需要多个头时再用这个（同名时以 auth_headers 为准）
-[exporter.auth_headers]
-Authorization = "Bearer your-token"
+auth_token = "PASTE_CLIENT_KEY_HERE"  # Omphalos 后台只返回一次的独立 key
+instance_id = "bot-alpha"            # 稳定标识，不是授权凭证
+auth_headers = {}
 ```
 
-## 7. 配置检查清单
+以上使用占位域名与凭据，不是已部署地址。Omphalos 的 202 仅反映接收边界，
+请按 [`RECEIVER_GUIDE.md` §8](RECEIVER_GUIDE.md) 核对队列、快照与实际查询值。
+
+## 7. legacy 配置检查清单
 
 上线前逐项确认：
 
 - [ ] `exporter.enabled = false` **或** `endpoint` 已正确填写
 - [ ] 若 `endpoint` 非空，**凭据在 `auth_token` / `auth_headers` 而非 URL**
-- [ ] 若 `endpoint` 非空，**接收端已开启鉴权**——否则插件不发鉴权头，
-      接收端要么放行（无保护）要么每次都 401 并最终熔断
-- [ ] `auth_header_name` 与接收端的鉴权头名**一致**
+- [ ] `endpoint` 使用 TLS，生产路径为 Omphalos 的 `/ingest`
+- [ ] 在 Omphalos 管理后台生成独立 client key，一次性明文已安全粘贴到 `auth_token`
+- [ ] `auth_header_name` 与服务端一致（默认 `X-Api-Key`）；不使用 `instance_id` 授权
+- [ ] 设置稳定且无敏感信息的 `instance_id`，不同 client 不共用 key
+- [ ] 不需要本地查询时 `http_server.enabled = false`
+- [ ] 不上传含密钥配置、`docs/client-config` 导出物或 keys；备份同样受控
 - [ ] 若端点对外暴露：`core.toml` 已配 `[http_router].api_keys`，
       且 `http_router_host` 保持 `127.0.0.1`（由反向代理暴露）
 - [ ] `prefix` 与其他插件不冲突
@@ -666,3 +707,94 @@ Authorization = "Bearer your-token"
 - [ ] 理解 `hash_salt` 非空 = 跨重启可关联
 - [ ] 保持 `expose_model_identity = false`（除非确认不需要隐藏 base_url）
 - [ ] 启动日志出现「遥测插件就绪」且参数与预期一致
+
+## 8. `[delivery]` 显式可靠模式
+
+本节逐项对应当前 `DeliverySection`；不修改用户已有配置。旧 schema 仍为 1.1.0，
+本模式使用独立 `protocol="telemetry-batch/2"`，不是插件版本升级或已验收声明。
+以下表中范围为配置 `Field` 约束；跨字段和路径校验另见表后说明。
+
+| 字段 | 类型 | 默认值 | 范围 / 语义 |
+|---|---|---|---|
+| `mode` | `Literal["legacy", "reliable_v2"]` | `"legacy"` | 仅这两个值；发送路径互斥，不自动降级 |
+| `server_url` | `str` | `""` | 接收端 HTTPS origin 或反向代理前缀；HTTP 仅 loopback；留空不启动 v2 |
+| `spool_path` | `str` | `"data/telemetry_exporter/outbox.sqlite3"` | 相对工作目录的数据库文件路径，不是目录；不在插件源码中 |
+| `max_bytes` | `int` | `536870912`（512 MiB） | ≥ `1048576`；Field 未声明上界；总容量预算，超限背压 |
+| `reserve_bytes` | `int` | `16777216`（16 MiB） | ≥ `1`；Field 未声明上界；预留回执和回收事务空间 |
+| `retry_base_seconds` | `float` | `1.0` | `0.1` – `60.0`；指数退避起点，带抖动 |
+| `retry_max_seconds` | `float` | `60.0` | `1.0` – `3600.0`；本地指数退避上限 |
+| `upload_timeout_seconds` | `float` | `10.0` | `0.1` – `10.0`；每个数据 HTTP 请求的总截止时间，不是整批分片上传总时长 |
+| `heartbeat_interval_seconds` | `float` | `30.0` | `5.0` – `60.0`；独立心跳周期；协议 nonce TTL 最大 120s，不是本地配置项 |
+| `heartbeat_timeout_seconds` | `float` | `5.0` | `0.1` – `5.0`；单次心跳 HTTP 总截止时间 |
+| `source_page_size` | `int` | `1000` | `1` – `1000`；每页读取并事务提交的源记录数，不是窗口明细截断上限 |
+
+### 8.1 校验与模式差异
+
+- 只有同时选择可靠模式、`exporter.enabled=true`、server URL 非空才构造运行时并打开 Spool；
+  默认 legacy/off 不创建可靠队列或发出 v2 请求。URL 不能含 userinfo、query、fragment、
+  控制字符、反斜线或 `.` / `..` 路径段；填 origin/代理前缀，**不要附加 `/ingest` 或 `/ingest/v2`**。
+- Spool 启动时还要求容量为不超过 `2^53-1` 的正整数，且预留量严格小于总量；
+  这是运行期校验，不是额外的 Field 上界。文件损坏、已有空文件或排他锁冲突会拒绝启动，
+  不自动删库重建。默认最小容量约束不表示任何最小值组合都能容纳实际数据。
+- v2 仅使用 `exporter.auth_header_name` / `exporter.auth_token`；**不读取 `auth_headers`**。
+  缺少/非法凭据时暂停网络发送，不会去掉非法头继续匿名发包。头名必须为合法 HTTP token，
+  不得占用 Host/Content-Length/Content-Type/Transfer-Encoding/Connection/Content-Encoding/Expect，
+  或 `X-Telemetry-Owner` / `X-Telemetry-Writer` / `X-Telemetry-Fence`；头值须为可打印 ASCII，最长 8192 字符。
+- 旧 `exporter.endpoint`、节流周期、超时、退避倍数、最大失败次数、实例展示字段均不驱动 v2。
+  429、5xx、断网或总超时会持久重试批次；`Retry-After` 大于本地退避时可延长等待，
+  不受本地退避上限截短；普通注册重试计数/等待保留在运行时内存，不是持久批次状态。
+- `collector.interval_seconds` 仍控制 v2 源观察频率，不改变固定 300s 封窗。
+  正值小于 0.1s 时运行时按 0.1s 下限调度；0 仅停止自动源观察，封窗、上传与心跳仍运行。
+  `/telemetry collect`、HTTP `/collect`、`Service.collect()` 在 v2 运行时会等待一次可靠明细采集并返回本地快照；并发调用合并，不强制封窗或发送旧协议。
+- `collector.source_timeout_seconds` 也限制 v2 基线、单页读取和安全快照采集等待；超时不推进源水位。
+  `collect_llm_delta` 与 `recent_limit` 在 v2 中不启用旧 delta/近期明细；完整逐请求记录走 v2 源读取器。
+- privacy 设置仍用于本地快照；v2 明细固定 `identity_mode="plain"`，真实模型 ID 不因旧隐私开关变为哈希。
+  精确组件来源无可信字段时保留 null/unknown；本次“发起服务/调用功能”由已采集的 `request_name` 展示。
+  v2 请求名仍按安全规则处理，不从它推断 origin 字段；供应商私有 URL、prompt、response、日志正文、API key 不进入 payload。
+  当前 v2 `snapshot_metrics.llm` 仅保留安全 summary，不携带旧分组列表或 recent。
+
+### 8.2 启用示例（仅占位，需接收端支持 v2）
+
+```toml
+[delivery]
+mode = "reliable_v2"
+server_url = "https://telemetry.example.com"
+spool_path = "data/telemetry_exporter/outbox.sqlite3"
+max_bytes = 536870912
+reserve_bytes = 16777216
+retry_base_seconds = 1.0
+retry_max_seconds = 60.0
+upload_timeout_seconds = 10.0
+heartbeat_interval_seconds = 30.0
+heartbeat_timeout_seconds = 5.0
+source_page_size = 1000
+
+[exporter]
+enabled = true
+auth_header_name = "X-Api-Key"
+auth_token = "PASTE_CLIENT_KEY_HERE"
+
+[http_server]
+enabled = false
+```
+
+首次读取当前源 ID 上界作基线，不导入旧历史。普通重启/换 key 不重置 source epoch；
+源 ID 倒退进入 `source_state="reset_required"`，并持久化 `source_reset_required` 闩锁；
+重启、源 ID 再次追平或人工重试凭据都不能清除该闩锁，不自动换 epoch。
+`/telemetry reset-exporter` 在 v2 中只执行人工 `resume_credentials`，重试**已加载**凭据；
+改 key 后仍需重载，不解除 fenced writer、注册冲突或 HELD 毒批，也不证明队列已经恢复交付。
+
+### 8.3 存储与运维检查
+
+- Spool 在实际写连接使用 WAL + `synchronous=FULL`，单进程排他锁与服务端 writer fencing 配合；
+  未收到匹配的整批 stored ACK 前不回收冻结内容，不能因重试次数或容量不足删除未 ACK 数据。
+- 文件含真实模型标识、源记录和私有 owner token；数据库、`-wal`、`-shm`、`.lock` 及备份均应限制访问。
+  创建时的 POSIX 模式不等于 Windows ACL 保证；部署者须落实权限。路径不出现在 v2 状态/心跳中。
+- 对 `delivery.delivery.overcapacity`、`held_batches`、最旧未确认时间、source unavailable/reset 与暂停状态告警。
+  超容量保持现有数据、不推进失败事务的水位；未知物理满盘下不承诺还能继续写回执。
+- 切换模式前停止旧路径并核对未确认批；不要删除 Spool、换路径或克隆运行来“修复”问题。
+  owner 轮换、源重建、gap 跳过、流退役和 HELD 解除没有自动管理流程。
+  只有经人工核对/退役并保留所需备份后才考虑移除运行文件，不能把删除当作恢复步骤。
+
+接入、整批确认与独立心跳规则见 [`RECEIVER_GUIDE.md` §12](RECEIVER_GUIDE.md#12-可靠模式telemetry-batch2)，
+状态字段见 [`API.md` §2.5.1](API.md#251-可靠模式的-delivery-状态)。

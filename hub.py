@@ -41,6 +41,10 @@ class TelemetryHub:
             config: 插件配置
         """
 
+        self._config = config
+        delivery = getattr(config, "delivery", None)
+        self._v2_mode = getattr(delivery, "mode", "legacy") == "reliable_v2"
+        self._v2_runtime: Any = None
         privacy = config.privacy
         masker = IdentifierMasker(
             hash_enabled=privacy.hash_identifiers,
@@ -57,13 +61,13 @@ class TelemetryHub:
         # 与滑动窗口的 llm.summary 互不干扰。
         self._delta_collector = (
             DeltaCollector(masker=masker)
-            if config.collector.collect_llm_delta
+            if config.collector.collect_llm_delta and not self._v2_mode
             else None
         )
         self._collector = TelemetryCollector(
             masker=masker,
             source_timeout=config.collector.source_timeout_seconds,
-            recent_limit=config.collector.recent_limit,
+            recent_limit=0 if self._v2_mode else config.collector.recent_limit,
             log_subscriber=self._log_subscriber,
             delta_collector=self._delta_collector,
         )
@@ -83,6 +87,7 @@ class TelemetryHub:
         self._scheduling_note = NON_SCHEDULING_COMPLIANCE_NOTE
         self._inflight_note = NON_INFLIGHT_COMPLIANCE_NOTE
         self._inflight: asyncio.Future[dict[str, Any]] | None = None
+        self._v2_inflight: asyncio.Future[dict[str, Any]] | None = None
         self._inflight_tasks: set[asyncio.Future[dict[str, Any]]] = set()
         self._stopped = False
         self._warn_if_memory_risky(config)
@@ -152,6 +157,26 @@ class TelemetryHub:
         return self._exporter
 
     @property
+    def v2_mode(self) -> bool:
+        """可靠模式和旧外发器互斥；缺失新增配置段时保持 legacy。"""
+        return self._v2_mode
+
+    def delivery_status(self) -> dict[str, Any]:
+        """只返回安全缓存，不在 HTTP/heartbeat 状态请求里访问 SQLite。"""
+        if not self._v2_mode:
+            return {"mode": "legacy"}
+        if self._v2_runtime is None:
+            return {
+                "mode": "reliable_v2", "running": False, "state": "not_configured",
+                "attribution_status": "unknown", "attribution_complete": False,
+            }
+        return self._v2_runtime.status()
+
+    def resume_v2_credentials(self) -> bool:
+        """只可人工重试当前鉴权；绝不换 writer 抢回 fenced 流。"""
+        return bool(self._v2_runtime is not None and self._v2_runtime.resume_credentials())
+
+    @property
     def http_enabled(self) -> bool:
         """本地只读 HTTP 端点是否启用。"""
 
@@ -194,7 +219,50 @@ class TelemetryHub:
         return [self._scheduling_note, self._inflight_note]
 
     async def collect_once(self) -> dict[str, Any]:
-        """执行一次采集、入库并尝试外发（single-flight）。
+        """公开按需入口：v2 同时观察明细；内部快照回调不反向调用此入口。"""
+        if self._stopped:
+            raise RuntimeError("telemetry_exporter 正在卸载，已拒绝新的采集请求")
+        if not self._v2_mode or self._v2_runtime is None:
+            return await self._collect_snapshot_once()
+        task = self._v2_inflight
+        if task is None or task.done():
+            from src.kernel.concurrency import get_task_manager
+
+            task = get_task_manager().create_task(
+                self._collect_v2_once(), name="telemetry_v2_on_demand", daemon=True,
+            ).task
+            assert task is not None
+            self._v2_inflight = task
+            self._track_inflight(task)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._v2_inflight is task and task.done():
+                self._v2_inflight = None
+
+    async def _collect_v2_once(self) -> dict[str, Any]:
+        """等本次可靠采集落盘，再返回由独立快照回调保存的原有快照结构。"""
+        await self._v2_runtime.collect_once(wait=True)
+        snapshot = self._registry.latest()
+        if snapshot is None:
+            raise RuntimeError("telemetry_snapshot_unavailable")
+        return snapshot
+
+    async def _collect_health_snapshot(self) -> dict[str, Any]:
+        """源 reset 后仅读框架内存健康，不再查询统计明细或窗口汇总。"""
+        from .compliance import CompatRegistry
+
+        if self._stopped:
+            raise RuntimeError("telemetry_exporter 正在卸载，已拒绝新的采集请求")
+        snapshot = {
+            "runtime": await self._collector.collect_runtime(CompatRegistry()),
+            "llm": {"summary": {"available": False, "reason": "source_reset"}},
+        }
+        self._registry.store(snapshot)
+        return snapshot
+
+    async def _collect_snapshot_once(self) -> dict[str, Any]:
+        """执行一次快照采集、入库并尝试旧模式外发（single-flight）。
 
         并发的采集请求被合并：定时任务、``GET /collect``、``/telemetry collect``
         与 ``Service.collect()`` 共享同一次进行中的采集。端点默认无鉴权，
@@ -226,7 +294,15 @@ class TelemetryHub:
 
         # 不合规引用：裸 asyncio.ensure_future 违反「后台任务走 task_manager」的规约，
         # 见 NON_INFLIGHT_COMPLIANCE_NOTE。框架未提供受治理的「一次性任务」出口。
-        task = asyncio.ensure_future(self._collect_and_store())
+        if self._v2_mode:
+            from src.kernel.concurrency import get_task_manager
+
+            task = get_task_manager().create_task(
+                self._collect_and_store(), name="telemetry_v2_snapshot", daemon=True,
+            ).task
+            assert task is not None
+        else:
+            task = asyncio.ensure_future(self._collect_and_store())
         self._inflight = task
         self._track_inflight(task)
         try:
@@ -281,7 +357,7 @@ class TelemetryHub:
             snapshot: 遥测快照
         """
 
-        if not self._exporter.active:
+        if self._v2_mode or not self._exporter.active:
             return
         if self._stopped:
             # 插件已进入卸载流程：快照已入库，但绝不再发往外部端点，
@@ -308,6 +384,25 @@ class TelemetryHub:
         subscriber = self._log_subscriber
         if subscriber is not None:
             await subscriber.start()
+        if self._v2_mode:
+            delivery = self._config.delivery
+            try:
+                if self._config.exporter.enabled and delivery.server_url.strip():
+                    # 延迟导入/构造：只有明确启用后才允许打开运行数据目录。
+                    from .v2_runtime import V2Runtime
+
+                    if self._v2_runtime is None:
+                        self._v2_runtime = V2Runtime(
+                            self._config, snapshot_collector=self._collect_snapshot_once,
+                            health_collector=self._collect_health_snapshot,
+                        )
+                    await self._v2_runtime.start()
+            except BaseException:
+                self._stopped = True
+                if subscriber is not None:
+                    await subscriber.stop()
+                raise
+            return
         self._scheduler.start(self.collect_once)
 
     async def stop(self) -> None:
@@ -323,7 +418,19 @@ class TelemetryHub:
 
         self._stopped = True
         try:
-            await self._scheduler.stop()
+            try:
+                if self._v2_runtime is not None:
+                    try:
+                        # 按需明细采集也可能持有 Spool；先取消结算，再关闭 runtime。
+                        task = self._v2_inflight
+                        if task is not None and not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                    finally:
+                        self._v2_inflight = None
+                        await self._v2_runtime.stop()
+            finally:
+                await self._scheduler.stop()
         finally:
             pending = [t for t in self._inflight_tasks if not t.done()]
             for task in pending:

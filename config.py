@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from src.app.plugin_system.base import BaseConfig, Field, SectionBase, config_section
 
@@ -125,6 +125,32 @@ class TelemetryExporterConfig(BaseConfig):
             description="是否强制要求 API 密钥鉴权（启用前必须先在 core.toml 配置 api_keys）",
         )
 
+    @config_section("delivery")
+    class DeliverySection(SectionBase):
+        """显式可靠批次选项；不修改既有用户配置或默认外发开关。"""
+
+        mode: Literal["legacy", "reliable_v2"] = Field(
+            default="legacy", description="legacy 与 reliable_v2 互斥，v2 不降级发送旧协议"
+        )
+        server_url: str = Field(
+            default="", description="v2 接收端 HTTPS origin 或反向代理前缀；HTTP 仅限 loopback"
+        )
+        spool_path: str = Field(
+            default="data/telemetry_exporter/outbox.sqlite3", description="持久可靠队列路径"
+        )
+        max_bytes: int = Field(
+            default=512 * 1024 * 1024, ge=1024 * 1024, description="Spool 容量上限，满时背压不丢未确认批"
+        )
+        reserve_bytes: int = Field(
+            default=16 * 1024 * 1024, ge=1, description="回执和回收事务保留空间"
+        )
+        retry_base_seconds: float = Field(default=1.0, ge=0.1, le=60.0, description="v2 短指数退避起点")
+        retry_max_seconds: float = Field(default=60.0, ge=1.0, le=3600.0, description="v2 指数退避上限")
+        upload_timeout_seconds: float = Field(default=10.0, ge=0.1, le=10.0, description="单个数据 HTTP 请求总截止")
+        heartbeat_interval_seconds: float = Field(default=30.0, ge=5.0, le=60.0, description="独立存活心跳间隔")
+        heartbeat_timeout_seconds: float = Field(default=5.0, ge=0.1, le=5.0, description="心跳 HTTP 总截止")
+        source_page_size: int = Field(default=1000, ge=1, le=1000, description="每页读取并持久化的源记录数")
+
     @config_section("exporter")
     class ExporterSection(SectionBase):
         """HTTP 外发配置。"""
@@ -221,3 +247,4 @@ class TelemetryExporterConfig(BaseConfig):
         default_factory=HttpServerSection, description="本地只读 HTTP 端点配置"
     )
     exporter: ExporterSection = Field(default_factory=ExporterSection, description="HTTP 外发配置")
+    delivery: DeliverySection = Field(default_factory=DeliverySection, description="可靠批次外发配置")

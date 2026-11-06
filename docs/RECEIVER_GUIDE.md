@@ -1,7 +1,14 @@
 # 接收方接入指南（telemetry_exporter → 你的端点）
 
-本文档面向**接收方**：你要搭建一个端点，让 Neo-MoFox 的 `telemetry_exporter`
-插件把遥测数据**推送给你**。
+本文档面向**接收方与部署运维**：Neo-MoFox 的 `telemetry_exporter`
+主动向 **Omphalos** 推送遥测。默认 `delivery.mode="legacy"` 且外发关闭；
+显式开启 legacy 后接入 `POST /ingest` + `X-Api-Key`。
+Omphalos 是生产接入目标；`demo_receiver` 仅用于演示旧协议严格校验，**不是生产策略参考**。
+
+> **先选模式**：§1–§11 保留 **legacy/v1** 快照协议、任意 2xx 成功与 at-most-once 规则。
+> 新的 **`delivery.mode="reliable_v2"`** 请看 [§12](#12-可靠模式telemetry-batch2)：
+> `/ingest/v2`、`telemetry-batch/2`、持久队列与整批 stored ACK；**不得套用旧 202 策略**。
+> reliable_v2 已获准实施，以下描述当前客户端行为与接入合同，**不是双端已验收或已上线声明**。
 
 > **方向说明**：遥测是**插件主动向外 POST**。
 > 插件自带的那套 HTTP 端点（`/snapshot`、`/health` 等）是给**本地运维排查**用的，
@@ -44,7 +51,7 @@ Neo-MoFox 实例                    你的接收服务
 ```json
 {
   "type": "telemetry.snapshot",
-  "schema": "1.0.0",
+  "schema": "1.1.0",
   "source": {
     "instance_id": "bot-alpha",
     "agent": "mofox-bot"
@@ -52,7 +59,7 @@ Neo-MoFox 实例                    你的接收服务
   "sent_at": 1792207073.652,
   "dedup_key": "bot-alpha:1763234567.89",
   "payload": {
-    "schema_version": "1.0.0",
+    "schema_version": "1.1.0",
     "collected_at": 1763234567.89,
     "duration_ms": 42.31,
     "instance": { "...": "进程信息" },
@@ -70,7 +77,7 @@ Neo-MoFox 实例                    你的接收服务
 | 顶层字段 | 类型 | 说明 |
 |---|---|---|
 | `type` | str | 固定 `"telemetry.snapshot"`。**未来可能新增其他 type，请按此字段分发，不要写死** |
-| `schema` | str | 报文（而非 payload）的结构版本，当前 `"1.0.0"` |
+| `schema` | str | 报文（而非 payload）的结构版本，当前 `"1.1.0"` |
 | `source.instance_id` | str | 实例标识。**多实例部署时靠它区分数据来自哪台 Bot** |
 | `source.agent` | str | 展示用来源名，默认 `"mofox-bot"`，可在插件配置改 |
 | `sent_at` | float | 插件发起推送的 Unix 时间戳（浮点秒） |
@@ -94,89 +101,57 @@ Neo-MoFox 实例                    你的接收服务
 | `schema` | **报文**顶层 | 报文**信封**的版本 | 信封结构变化（增删顶层字段、改变 `type` 语义） |
 | `payload.schema_version` | `payload` 内 | 快照**内容**的版本 | 快照内部增删字段 |
 
-两者当前都是 `"1.0.0"`，但**各自独立演进**。
-本轮新增的 `logs` 段就属于 `payload` 内部的新增字段——
-`payload.schema_version` 仍是 `"1.0.0"`，因为它**没有改变任何既有字段的语义**。
+两者当前都是 `"1.1.0"`，已包含 `llm_delta`，但**各自独立演进**。
+插件 manifest 版本仍为 **1.0.0**，最低核心版本也仍为 **1.0.0**；
+不要用这两个部署版本替代 wire 版本，也不要仅因文档同步另升版本。
 
-#### 服务端的处理规则
+#### Omphalos 的处理边界
 
-| 情况 | 该怎么做 | 常见错误 |
+| 情况 | 生产接收规则 |
+|---|---|
+| 不认识的字段或段 | 容忍扩展，不因新增字段中断推送 |
+| 不认识的 schema / type，或 payload 格式异常 | 不强行解释为正常指标；记录业务错误/丢弃情况，HTTP 仍返回 **202** |
+| 无效或未授权的 key | 拒绝业务写入，不认领 client；HTTP 仍返回 **202**，避免触发客户端永久熔断 |
+| 正常报文 | 经鉴权与校验后进入接收队列，HTTP 返回 **202**；后台消费结果另行检查 |
+
+**202 只是接收边界/内存队列的结果，不代表校验成功、业务入库或持久化完成。**
+业务拒绝与格式异常返回 202 是传输策略，**不是绕过鉴权**：被拒绝的数据不得
+进入正常业务存储。必须检查服务端队列 `errors` / `drop`、快照 `count` /
+`last_seen`，并查询实际数值，不能把插件的 `last_success_at` 当入库证明。
+
+`demo_receiver` 采用不同的严格策略：鉴权失败 **401**，非法 type / payload /
+跨主版本等返回 **400**。它可以演示客户端退避/熔断，**不能代替 Omphalos 的
+生产策略或部署验收**。非 2xx 仍会推进插件失败计数，详见 §4。
+
+应同时保留 `schema` 与 `payload.schema_version`，方便区分版本演进与数据降级；
+不要只用精确版本白名单拒绝所有未来扩展，也不要把未知结构按旧指标硬解析。
+
+### 2.2 ⚠️ 计数语义：窗口、增量、累计值分开处理
+
+| 数据 | 可做什么 | 不可做什么 |
 |---|---|---|
-| `payload` 里有你不认识的**字段** | **忽略它**即可 | ❌ 遇到未知字段就返回 4xx → 插件退避到熔断，所有数据全停 |
-| `payload` 里有你不认识的**段**（如未来的 `xxx`） | **忽略整个段** | ❌ 写死字段白名单做严格校验 |
-| `schema` 是你不认识的**次版本**（如 `1.1.0`） | **仍返回 2xx**，把报文**原样落盘**不解析 | ❌ 返回 4xx 拒绝 → 插件熔断 |
-| `schema` 是你不认识的**主版本**（如 `2.0.0`） | 见下方「跨主版本：两种取舍」 | ❌ 未经思考就选一边 |
-| `type` 不是 `"telemetry.snapshot"` | **仍返回 2xx**，按 `type` 分发到别的处理器 | ❌ 返回 400 |
-| `payload` 不是对象 | **仍返回 2xx**（见下方脚注） | ❌ 返回 400 |
+| `llm.summary` 等窗口聚合 | 按 `collected_at` 展示该时刻窗口值 | 跨报文累加，或把差分当真实新增消耗 |
+| `llm_delta` 且 `partial=false` | 去重并校验区间无重叠及覆盖后，累加计数/token/成本 | 无视缺口宣称精确账单；直接相加比率/平均值 |
+| `llm_delta` 且 `partial=true` | 原始展示、诊断初次/重载回扫 | 并入精确区间净消耗，或与正常段相加 |
+| `logs` | 累计展示；同 epoch 内计算已观测差分（§2.4） | 当作瞬时活跃问题数，或保证区间真实新增总数 |
 
-> **脚注：参考实现对"确实无法处理"的几项返回的是 400，不是 2xx。**
-> `demo_receiver/server.py` 对未知 `type`、`payload` 非对象、跨主版本 schema
-> 都返回 **400**——它选的是"看得见的失败"策略（理由见 `demo_receiver/README.md`
-> 的「报文契约校验」一节）。本表写的是"更宽容"的推荐做法。
-> **两种都成立，但你要明确选一种，并让你的实现与文档一致。**
-> 特别注意：返回 4xx 会让插件退避并最终**熔断**（且不自动恢复），
-> 代价是**所有**数据停止，而不只是少一份。
+`llm.summary.data.window_hours` 是窗口小时数（框架默认 **5 小时**，可配置）。
+按 300s 推送一次、5h 窗口直接累加，重叠数据可能被反复计入约 **60 倍**。
+窗口差分又混合了新进入与过期离开的请求，不能替代 `llm_delta`。
 
-> **核心原则：你的接收端是"尽力存储"而非"严格校验"。**
->
-> 报文看不懂 **≠** 接收端故障。返回非 2xx 会让插件把这次推送判为失败，
-> 退避、最终熔断——**你的所有数据会同时停止**，而不是只少一份。
-> 正确做法：**优先返回 2xx**，把看不懂的报文原样落盘或丢进"待处理"队列，
-> 让人事后排查。
+`llm_delta.data` 含 `window_start`、`window_end`、`partial`、`summary`、
+`by_model`、`by_request_name`，以及 `semantic="committed_records_since_observation"`。
+正常段的 **`(start, end]` 是观测边界**：本地通过已提交记录 ID 水位保证各记录只计一次，
+迟到写入会归到下一次观测，不按请求 timestamp 回填历史账单；ID 水位不会出境。
+首次加载/重载回扫框架窗口（默认 5h）是 **partial**，不是精确增量。
+服务端 coverage 应保留 semantic（新口径 / mixed / unspecified）、observation_deltas，
+并明确 `request_time_billing=false`；未知旧口径不能追认为新观测口径。
+字段、分组上限与失败形状见 [`API.md` §3.10](API.md#310-llm_delta显式区间增量)。
 
-#### 跨主版本：两种取舍，选一种并想清楚
-
-跨主版本（如 `2.0.0`）意味着**结构可能彻底不兼容**（字段被删、语义被改）。
-这时有两种都说得通的策略，**你必须明确选一种**：
-
-| 策略 | 做法 | 代价 | 适合 |
-|---|---|---|---|
-| **A. 照存不解析** | 返回 2xx，把报文原样落盘，交给离线任务/人工处理 | 你暂时看不懂这批数据；但**推送不中断** | 推送周期短、不能停数据流 |
-| **B. 明确拒绝** | 返回 4xx，让插件退避并最终熔断 | 数据流**暂停**，直到你升级接收端 | 你宁可"看得见的失败"，也不愿"看不懂的数据被当成正常数据存下来" |
-
-> ⚠️ **策略 B 的代价常被低估**：返回 4xx 后，插件会退避
-> 10s → 20s → 40s → 80s → 160s，第 5 次失败即**熔断**，
-> 且**熔断不自动恢复**——必须人工 `/telemetry reset-exporter`。
-> 在此期间，你的接收端会**一条数据都收不到**。
->
-> 如果你选 B，请确保有监控能告警"推送已熔断"。
-
-参考实现（[`demo_receiver/server.py`](../../demo_receiver/server.py)）选的是 **B**：
-同主版本的新版本 → 照存 + 告警；跨主版本 → 400。
-`demo_receiver/README.md` 的「报文契约校验」一节写明了这是**刻意的取舍**。
-若你的推送周期很长，更应改成 A。
-
-#### 想知道"对方是不是升级了"怎么办
-
-把 `schema` 和 `payload.schema_version` **一起存下来**。
-收到不认识的版本时，你能在库里看到"某个实例从 1.0.0 变成了 1.1.0"，
-而不是面对一堆"突然多出来的字段"却不知道来源。
-
-参考实现（[`demo_receiver/server.py`](../../demo_receiver/server.py)）的做法是：
-已登记的版本 → 照存；同主版本的新版本 → **照存 + 告警**（提示你该核对字段了）；
-跨主版本 → 返回 400（那才是真的无法处理）。
-
-### 2.2 ⚠️ 计数语义：滑动窗口，不是增量
-
-**这是最容易造成数量级错误的地方。**
-
-`payload.llm.*` 全部是**滑动窗口聚合值**，不是"自上次推送以来的增量"。
-窗口长度见 `llm.summary.data.window_hours`（框架默认 **5 小时**，可由
-`config/core.toml` 的 `[llm_stats].window_hours` 调整——**别假设是常数**，
-直接读报文里这个字段）。
-
-**错误做法（会导致系统性低估）**：
-
-```text
-# ✗ 错：把窗口值当增量累加
-db.insert(tokens=body["payload"]["llm"]["summary"]["data"]["total_tokens"])
-```
-
-按 300s 推送一次、5h 窗口算，同一批 token 会被重复计入 **60 倍**。
-
-**正确做法**：把窗口值当作**该时刻的快照点**直接使用；或按 `collected_at`
-取点画时间序列。**永远不要跨报文做差分** —— 因为本链路
-at-most-once 有缺口（§5），差分结果毫无意义。
+默认采集 60s、外发 300s 时，一个 wire delta 可能合并多个未尝试采集区间。
+接收端应读它自己的边界，不用 `sent_at` 或采集周期反推；本地 `/snapshot`
+与 wire 的 delta 可能不同。实际推送失败不重放，覆盖不足须标为**已观测值/有缺口**，
+而不是把缺口补零，或承诺可靠计费。
 
 ### 2.3 各段的可用性标记并不统一
 
@@ -256,10 +231,12 @@ rows   = recent.get("requests") if recent.get("enabled") else None
 > **不代表**此刻还有多少问题没解决。插件重启后计数归零
 > （`scope: "this_process"` 已标注这一点）。
 
-> ⚠️ **不要跨报文做差分。**
-> 与 §2.2 的 LLM 窗口值同理：本链路 at-most-once 有缺口，
-> 相邻报文的差值既可能漏计也可能重复，差分不可信。
-> 正确用法是把它当作**该时刻的累计快照点**直接入库画时间序列。
+> ⚠️ **不要把跨报文差分直接当成区间真实新增总数。**
+> Omphalos 可以同时展示累计值与**同 epoch 的已观测增量**：先按 client 去重、
+> 排序，确认基线有效且计数未回落，再计算差值。重启/重载要切断计数生命周期，
+> 无基线时不能把首个累计值当本区间新增。插件没有可证明连续性的 epoch 字段，
+> 稳定 `instance_id` 也不代表进程没重启。漏报、订阅中断或区间边界缺少样本
+> 均可能使结果低估；必须保留缺口/未知标记，不能保证区间真实总数。
 
 > ⚠️ **本段不含日志内容。**
 > 只有条数，没有消息文本、logger 名或元数据——日志正文可能含用户数据
@@ -267,65 +244,35 @@ rows   = recent.get("requests") if recent.get("enabled") else None
 
 #### 2.4.1 服务端该怎么用这一段
 
-`logs` 是**运维健康度信号**，最常见的用法是**告警**，而不是入库做趋势图。
+`logs` 是**运维健康度信号**。Omphalos 的累计显示与区间差分应分清口径：
 
 | 你想做什么 | 怎么做 |
 |---|---|
-| 告警"这个 Bot 一直在报错" | 存每条报文的 `logs.data.error`，**按时间顺序看绝对值**；阈值用绝对值（如 `error > 50`） |
-| 展示"错误数趋势" | 把 `logs.data.error` 当**快照点**入库画时间序列，**不要**把相邻两条相减 |
-| 判断"有没有问题" | `available: true` 且 `error > 0` → 有过错误；`available: false` → **取不到**，不是"没有错误" |
+| 展示累计日志 | 展示最新有效 `logs.data.error` 等计数，标为本次计数生命周期累计 |
+| 展示区间已观测增量 | 同 epoch、已去重排序、有有效基线且计数不回落时做差；同时显示实际覆盖时间与缺口 |
+| 判断是否有过错误 | `available: true` 且 `error > 0` 表示有过错误，不代表现在仍在报错 |
+| 处理不可用 | `available: false` 显示未知，不能渲染成 0 |
 
-> ⚠️ **`available: false` 与 `error: 0` 完全是两回事。**
-> 前者是"取不到数据"，后者是"确实没有错误"。
-> 把 `available: false` 当成 0 处理，会让你在插件出问题时**误判系统健康**。
-> 正确做法：把 `available: false` 渲染成"未知"，并对"长期取不到"单独告警。
+例如同 epoch 的计数从 120 到 130，可说两次有效观测间增加 10 条；
+若这两点跨越几天，就不能称为“最近一分钟新增 10 条”。若所选区间的
+起点没有基线，或中间重启而未被识别，差分不能保证真实区间总数。
+**累计值不直接用于新增告警，区间差分也必须保留上述观测限制。**
 
-> ⚠️ **累计值不能直接做"新增错误数"告警。**
-> 某实例的 `error` 从 120 涨到 130，说明**累计多了 10 条**。
-> 但这 10 条**可能跨了几天**（取决于推送周期与插件运行时长），
-> 你无法据此判断"刚刚爆发了 10 个错误"。
-> 要做增量告警，请看**你入库的时间序列斜率**，而不是报文差分。
+##### 建议的存储与告警
 
-##### 建议的存储方式
-
-`logs` 段的字段都是**标量**，建议按"每实例 + 每时刻一行"存：
-
-```sql
-CREATE TABLE log_counts (
-    instance_id    TEXT    NOT NULL,  -- body["source"]["instance_id"]
-    collected_at   REAL    NOT NULL,  -- payload["collected_at"]
-    received_at    REAL    NOT NULL,  -- 你自己的入库时刻
-    error_count    INTEGER,           -- payload["logs"]["data"]["error"]
-    warning_count  INTEGER,           -- payload["logs"]["data"]["warning"]
-    critical_count INTEGER,           -- payload["logs"]["data"]["critical"]
-    total_count    INTEGER,           -- payload["logs"]["data"]["total"]
-    available      INTEGER NOT NULL   -- payload["logs"]["available"] ? 1 : 0
-);
-CREATE INDEX idx_log_counts_instance ON log_counts (instance_id, received_at);
-```
-
-`available` 单独存一列很关键：它是"这条记录到底有没有数据"的标志，
-不要用 `error_count IS NULL` 代替（两者语义不同：一个是取不到，
-一个是取到了但为 0）。
-
-##### 告警建议
+保存由 key 绑定的 `client_id`、实例展示标识、`collected_at`、`received_at`、
+原始累计计数与 `available`；不要只存差分而丢掉基线证据。epoch 是服务端对
+计数生命周期的判定，不是该协议已有的独立字段。跨 client 或跨 epoch 不差分。
 
 | 告警 | 判据 | 说明 |
 |---|---|---|
-| 该实例在报错 | `available = 1 AND error_count > 0` | 绝对值阈值，按你的容忍度定 |
-| 错误在累积 | 最近 N 分钟的 `error_count` 单调上升 | 看趋势，不要看差分 |
-| **采集失联** | 距上次 `received_at` 超过 N 个推送周期 | 这条**比错误数更重要** |
-| **日志统计不可用** | 连续多条 `available = 0` | 说明插件侧订阅出问题，**不是**"系统没问题" |
+| 累计出现过错误 | 最新有效累计值超过阈值 | 不是当前未解决问题数 |
+| 已观测错误增长 | 同 epoch 的有效样本差值/覆盖时长超过阈值 | 明示采样范围，不宣称精确区间总量 |
+| **采集失联** | 距上次有效快照超过配置的 stale 阈值 | 阈值应适配推送周期、采集耗时与网络裕量 |
+| **日志统计不可用** | 连续多条 `available = 0` | 不能解释成系统健康 |
 
-最后两条经常被忽略。插件的 `logs` 段拿不到值时（如内核事件订阅失效），
-会**诚实地报 `available: false`**——如果接收端把它当 0 处理，
-最需要报警的时候反而没有信号。
-
-##### 存储成本
-
-`logs` 段很小（**几十字节**），远小于 `llm.by_stream` 等段。
-即使每 30 秒存一行、10 个实例，一年也就约 1000 万行 / 几百 MB，
-不是你的容量瓶颈。真正需要控制体积的是 `llm.by_stream`（见 §7.2）。
+日志漏报、重启与无基线可能低估增量。服务端的队列错误/丢弃也须单独监控，
+否则“返回 202”可能掩盖从未入库的问题。
 
 ## 3. 鉴权
 
@@ -341,37 +288,28 @@ CREATE INDEX idx_log_counts_instance ON log_counts (instance_id, received_at);
 | `exporter.auth_token` | 鉴权头**值**（令牌） | `""`（不发鉴权头） |
 | `exporter.auth_headers` | 进阶：多个头 | `{}` |
 
-### 3.1 静态 Token（推荐，最简单）
+### 3.1 Omphalos 管理后台生成 client key
 
-**服务端**生成 key（示例用 Python 标准库，无需第三方依赖）：
+服务端使用 CSPRNG（Python `secrets.token_urlsafe(32)`）生成 key，
+数据库仅保存其哈希和显示前缀，不保存完整明文 key。不要用时间戳或普通随机数代替。
 
-```python
-import secrets
-
-def generate_api_key() -> str:
-    """生成 32 字节随机 key（URL-safe，可直接放进 TOML 字符串）。"""
-    return secrets.token_urlsafe(32)
-```
-
-> ⚠️ 必须用 `secrets`（CSPRNG），**不要用 `random`**——这是凭据，
-> 可预测的伪随机数等同于没有鉴权。
-
-把生成的 key 交给运维，配置到**插件**：
+1. 在服务端管理后台为该 client 生成**独立 key**；不要多个 client 共用凭据。
+2. 明文 key **只返回一次**，安全交给运维并粘贴到插件的 `exporter.auth_token`。
+   不要把真实 key 放进本文、工单、截图或版本库。
+3. 配置生产 TLS 端点与稳定实例标识，重载插件后进行 §8 的入库验收。
 
 ```toml
 [exporter]
 enabled = true
 endpoint = "https://telemetry.example.com/ingest"
 auth_header_name = "X-Api-Key"
-auth_token = "服务端生成的 key"
+auth_token = "PASTE_CLIENT_KEY_HERE"  # 替换为后台只显示一次的 key
+instance_id = "bot-alpha"
 ```
 
-你的端点校验该头即可：
-
-```python
-if request.headers.get("X-Api-Key") != EXPECTED_KEY:
-    raise HTTPException(status_code=401)
-```
+**client 归属按 key 认领**，服务端不能信任报文中的 `instance_id`、`agent`
+或自定义头作为授权身份。`instance_id` 是稳定展示与关联标识，不是鉴权凭证。
+业务鉴权失败返回 202 仍必须拒绝业务写入；它不代表授权成功。
 
 > ⚠️ **不要把 token 写在 URL 里**（`?token=xxx`）。
 > 插件虽会脱敏自身的错误日志，但 URL 会出现在网络层与中间设备日志中。
@@ -414,8 +352,9 @@ X-Tenant     = "team-a"
 > 属于传输层语义，手动设置会造成请求走私或解析歧义。
 > 其他自定义头（如 `X-Api-Key`、`Authorization`、`X-Tenant`）都会原样发出。
 >
-> ⚠️ **`auth_token` 留空 = 插件不发送任何鉴权头**。此时你的端点**必须也不校验**，
-> 否则每次推送都 401，连续 5 次即熔断且不会自动恢复。
+> ⚠️ **`auth_token` 留空 = 插件不发送独立鉴权头**（进阶 `auth_headers` 仍可提供凭据）。
+> 生产服务端不得因此关闭鉴权：Omphalos 对缺失/无效 key 返回 202 但不写业务数据；
+> 严格返回 401 的 demo 接收端则会触发失败计数，连续失败可熔断。
 >
 > ⚠️ **重复同名头取"第一个"**。若客户端或中间代理发了两个 `X-Api-Key`
 > （如 `good,bad`），框架按**首个**取值判断：`good,bad` → 通过，
@@ -486,45 +425,45 @@ return Response(status_code=202)   # 202 Accepted 很合适
 > 插件把所有非 2xx 一视同仁。如果你想「拒绝且不再重试」，
 > 唯一办法是让它认为成功（2xx），或修好问题后人工 reset。
 
-## 5. 投递语义：at-most-once，且有缺口
+## 5. legacy 投递语义：at-most-once，且有缺口
 
 > ⚠️ **这是本链路最容易被误解的地方，请务必读完。**
 
-**插件不做任何重放。** 每次推送携带的都是在那一刻**新采集**的数据
-（`hub.py` 每次 tick 都重新 `collector.collect()`）。
-推送失败时，该快照**直接丢弃**，下一次是**全新的一份**。
+**插件不重放已尝试的快照。** 需要区分“采集完成但尚未尝试发送”与“实际 HTTP 尝试”：
 
-因此：
-
-| 你必须知道的 | 说明 |
+| 阶段 | `llm_delta` 的处理 |
 |---|---|
-| 链路性质 | **at-most-once**，且**有缺口** |
-| 失败会补发吗 | **不会**。失败即丢失该时点数据 |
-| `dedup_key` 会重复吗 | 几乎不会（每份快照 `collected_at` 不同）。它只是**防御性**去重键 |
-| 能靠重试补数吗 | **不能**。不要设计任何依赖补发的逻辑 |
-| 指标怎么算 | 直接用窗口值，**不要跨报文做差分或累加** |
+| 节流、退避、熔断或已有请求在途，本次未尝试 | 保留未尝试增量，合并到一个有界待发区间，不保存所有历史快照 |
+| 实际尝试发送 | 用待发聚合替换 wire 中的 delta，发送前消费这份待发聚合 |
+| 该尝试失败（超时、连接错误、非 2xx） | **丢弃，不回填、不重放**；后续推送只承载新的未尝试增量 |
+| 插件重载/进程退出 | 内存待发状态不持久化，可能丢失；重新回扫的数据为 partial |
 
-**接收方应把本链路当作"带缺口的采样流"**：任何一段时间没有数据都是正常的
-（端点故障、熔断、插件未采集），而不是"数据丢了需要补"。
+默认 60s 采集、300s 推送不会仅因节流就丢掉中间尚未尝试的增量；
+这不是可靠重试队列。wire 快照仍以当次采集的 `collected_at` 形成 `dedup_key`，
+但其 delta 可覆盖多个采集区间；本地历史保留原始采集快照，不被外发聚合改写。
+旧快照调用不会消费更新的待发段；已经尝试过的 `collected_at` 不再用于新 HTTP 尝试。
+同毫秒采集时间碰撞时，新段继续保留到具有新去重键的快照，避免同键承载不同增量。
+人工 reset 清除退避/熔断状态，但不清除当前外发器的快照身份水位。
+含 partial 或不连续区间的聚合仍须视为 partial，**整段不能并入精确净消耗**。
 
-### 5.1 幂等（防御性，非必需）
+**链路仍是 at-most-once，且有缺口**：传输失败、采集/订阅缺口、重载和服务端
+队列丢弃均不能靠自动补发恢复。缺口应暴露并告警，不是零用量，
+更不能把遥测当作可靠计费/精确账单。各类指标的可加性见 §2.2。
 
-虽然实际几乎不会重复，但网络层重传、或人工重复触发 `/collect` 都可能
-产生重复。用 `dedup_key` 做一层防御：
+### 5.1 幂等与 client 隔离
 
-```python
-# body 是已解析的报文
-dedup_key = body["dedup_key"]
-ok = redis.set(f"tel:{dedup_key}", 1, nx=True, ex=86400)
-if not ok:
-    return Response(status_code=202)   # 重复，确认成功即可
-```
+接收端须防御人工重放或代理重复投递。**去重作用域是 `(client_id, dedup_key)`**，
+其中 `client_id` 由有效 key 绑定，不能取自报文。不得对 `dedup_key` 做全局唯一去重：
+两个 client 可使用相同 `instance_id` 和采集时间，全局去重会误吞另一 client 的快照。
 
-- 键：`dedup_key`（格式 `<instance_id>:<collected_at>`）
-- **注意**：先持久化成功，再落去重键；反之会在崩溃时丢数据
-- TTL 24 小时足够
-- `instance_id` 是配置的自由文本，可能含 `:`。**不要**直接 `split(":")` 解析
-  `dedup_key`，整体当键用
+- 先验证 `dedup_key` 的类型与格式（`<非空实例标识>:<浮点时间戳>`，示例见 §7.1）。
+  缺失、`bot:None` 等非法键不能作为恒定去重键；应明确拒绝业务写入或禁用该条去重，
+  不得静默吞掉该实例的所有后续数据。
+- 持久化与防重复写入应使用同一事务/唯一约束，不能先永久标记成功再尝试入库。
+  内存队列的入队去重也不等于数据库已持久化。
+- 验收：同 client + 同键只产生一条快照；不同 client + 同键各自保留。
+- `instance_id` 可能含 `:`，不要直接 `split(":")`；将整个合法 `dedup_key`
+  与 `client_id` 组成作用域键。保留期应覆盖接收方自己的重放风险，不能假设 TTL 一到就安全。
 
 ## 6. 重试与熔断的时间线
 
@@ -575,122 +514,70 @@ if not ok:
 
 ## 7. 你的端点应该怎么写
 
-### 7.1 最小可用实现（FastAPI）
+### 7.1 Omphalos 接收边界与后台消费
 
-要点：**校验 → 入队 → 立刻返回 202**。请求内绝不做重活。
+接入现有 Omphalos，而不是把一个内存队列 demo 当成生产服务：
+
+1. 从 `X-Api-Key` 解析并验证服务端生成的 key，使用其绑定的 `client_id`；
+   不用 `source.instance_id`、`agent` 或自定义租户头授权认领 client。
+2. 校验报文。业务拒绝/格式异常返回 202，但**不写入正常业务数据**，
+   并通过服务端错误/丢弃指标暴露原因。
+3. 正常报文入接收队列后尽快返回 202。**内存入队不是落盘**，
+   队列满、后台错误、进程退出等仍可能丢失数据。
+4. 后台消费按 `(client_id, dedup_key)` 去重并持久化。应验收相同 client 的
+   重复键不重复入库，而不同 client 的同名键互不吞数（§5.1）。
+5. 结合队列 `errors` / `drop`、快照 `count` / `last_seen` 与查询真实值验收。
+   HTTP 202、插件 `last_success_at` 或队列长度单独看都不能证明最终入库。
+
+这里描述的是接入与验收契约，不是新的服务端 API，也不表示已完成
+Docker、systemd、nginx 或 TLS 生产部署验证。
+
+下面仅演示**格式守卫与 client 作用域的入队交接**，不是 Omphalos 源码，
+也不是可直接上线的服务：凭据表是占位，队列在内存且没有后台消费者。
+真正消费者须在持久化事务中用 `scope_key` 去重；不能把“入队”写成“落盘”。
 
 ```python
-import json
-import logging
-import secrets
+import re
+from collections import deque
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, Request, Response
 
 app = FastAPI()
-
-#: 鉴权头名——必须与插件的 exporter.auth_header_name 一致
-AUTH_HEADER = "X-Api-Key"
-#: 鉴权 key——用 secrets 生成，不要写死（见 §3.1）
-EXPECTED_KEY = secrets.token_urlsafe(32)
-
-#: 换成你的 MQ / 后台任务设施
-queue: list[dict] = []
-
-# 内存去重（生产建议 Redis；这是防御性的，实际几乎不会命中）
-seen: set[str] = set()
-
-#: dedup_key 的合法格式：<instance_id>:<collected_at 浮点数>。
-#: ⚠️ 格式非法的 key（如 "bot-x:None"）**不能**拿去重——它对同一实例的
-#: 每份快照都相同，去重会把该实例后续所有快照静默丢弃。
-import re
-_DEDUP_KEY_RE = re.compile(r"^.+\:\d+\.\d+$")
-
-#: 你已完全理解的报文 schema 版本。
-#: 未登记的版本走"照存 + 告警"，不拒绝（见 §2.1.1）。
-KNOWN_SCHEMAS = {"1.0.0"}
-
-
-def _is_same_major(schema: str, known: str = "1.0.0") -> bool:
-    """判断两个 semver 是否同主版本。解析不了就当作**不同**（更保守）。
-
-    只有在你想区分「同主版本的小版本升级」与「跨主版本的破坏性变更」、
-    并对两者采取**不同**处理时，才需要这个函数——例如：
-
-        if _is_same_major(schema):
-            queue.append(body)          # 小版本升级：照存 + 告警
-            return Response(status_code=202)
-        return JSONResponse(              # 跨主版本：明确拒绝（策略 B）
-            {"ok": False, "error": "unsupported schema"}, status_code=400
-    """
-    import re
-
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", str(schema))
-    n = re.match(r"^(\d+)\.(\d+)\.(\d+)$", known)
-    return bool(m and n and m.group(1) == n.group(1))
+CLIENT_KEYS = {"EXAMPLE_ONLY_REPLACE_ME": "example-client"}
+queue: deque[tuple[tuple[str, str], dict[str, Any]]] = deque()
+metrics = {"errors": 0, "drop": 0}
+_DEDUP_KEY_RE = re.compile(r"^.+:\d+\.\d+$")
 
 
 @app.post("/ingest")
-async def ingest(request: Request):
-    # 1) 鉴权：失败返回 4xx 会被插件当"发送失败"反复重试并最终熔断，
-    #    所以认证服务异常时应返回 2xx 或短暂挂起，避免污染退避状态。
-    #
-    #    头名从配置来（与插件的 exporter.auth_header_name 对应），
-    #    不要用 Header(default=None) 把头名写死——那样插件换了头名就收不到。
-    #    用 secrets.compare_digest 做常量时间比较，避免时序侧信道。
-    provided = request.headers.get(AUTH_HEADER)
-    if not provided or not secrets.compare_digest(provided, EXPECTED_KEY):
-        raise HTTPException(status_code=401)
-
-    raw = await request.body()
+async def ingest(request: Request) -> Response:
+    """仅演示接收边界；202 不表示鉴权通过或持久化完成。"""
+    client_id = CLIENT_KEYS.get(request.headers.get("X-Api-Key", ""))
+    if client_id is None:
+        metrics["errors"] += 1
+        return Response(status_code=202)  # 拒绝业务写入，不认领 client
     try:
-        body = json.loads(raw)
-    except Exception:
-        # 报文解析不了不代表接收端坏了；仍返回 2xx，避免触发无谓重试
-        logging.warning("收到无法解析的报文: %s", raw[:200])
+        body = await request.json()
+    except ValueError:
+        metrics["errors"] += 1
         return Response(status_code=202)
-
-    # 2) 未知 type / 未来 schema：落盘不解析，仍返回 2xx
-    if body.get("type") != "telemetry.snapshot":
-        logging.info("忽略未知 type=%s", body.get("type"))
+    if not isinstance(body, dict) or not isinstance(body.get("payload"), dict):
+        metrics["errors"] += 1
         return Response(status_code=202)
-
-    # 2b) 未来 schema 版本：同样落盘不解析，仍返回 2xx。
-    #     ⚠️ 不要因为"看不懂"就返回 4xx——那会让插件退避到熔断，
-    #     你的**所有**数据同时停止，而不是只少一份。
-    #     已登记的版本才做严格校验；未登记的当"未来的自己"处理。
-    #     （本例实现的是**策略 A：照存 + 202**。参考实现 server.py
-    #      选的是**策略 B：跨主版本返 400**。二者皆可，但要选一种。）
-    payload = body.get("payload")
-    if not isinstance(payload, dict):
-        logging.info("payload 不是对象，落盘不解析")
+    key = body.get("dedup_key")
+    if not isinstance(key, str):
+        metrics["errors"] += 1
         return Response(status_code=202)
-
-    schema = body.get("schema")
-    if schema not in KNOWN_SCHEMAS:
-        # 未登记的 schema。
-        # ⚠️ 这里有**两种**都说得通的策略（见 §2.1.1），必须明确选一种：
-        #   A) 照存不解析、返回 2xx —— 推送不中断（推荐给推送周期短的场景）
-        #   B) 返回 4xx、让插件退避熔断 —— 看得见的失败（参考实现选的是 B）
-        # 下面实现的是 A。若你想改成 B，把 return 换成 4xx 即可，
-        # 但请记得：熔断**不会自动恢复**，需人工 reset。
-        logging.warning("未登记的 schema=%s，已落盘待人工核对", schema)
-        queue.append(body)     # 原样落盘，人工/离线任务处理
-        return Response(status_code=202)
-
-    # 3. 去重：同一份快照重复投递时只入队一次。
-    #    ⚠️ 只对**格式合法**的 dedup_key 去重——格式非法的（如 "bot:None"）
-    #    对该实例的每份快照都相同，拿它去重会把后续快照全部静默丢弃。
-    #    合法格式：<任意非空>:<浮点数>，例如 "bot-alpha:1763234567.89"。
-    key = body.get("dedup_key", "")
-    if _DEDUP_KEY_RE.fullmatch(key) and key not in seen:
-        queue.append(body)          # 换成你的 MQ 写入
-        seen.add(key)
-    elif key and not _DEDUP_KEY_RE.fullmatch(key):
-        # 格式非法 -> **不去重**，照常入库
-        logging.warning("dedup_key 格式非法，跳过去重: %r", key)
-        queue.append(body)
-
-    return Response(status_code=202)   # 尽快返回，别让插件超时
+    if _DEDUP_KEY_RE.fullmatch(key):
+        scope_key = (client_id, key)  # 不得仅用 key 做全局去重
+        if len(queue) >= 1000:
+            metrics["drop"] += 1
+        else:
+            queue.append((scope_key, body))  # 仅入内存，后台事务负责去重/入库
+    else:
+        metrics["errors"] += 1  # 非法键拒绝业务写入，不能当恒定去重键
+    return Response(status_code=202)
 ```
 
 #### 7.1.1 提取 `logs` 段（安全解析示范）
@@ -781,37 +668,41 @@ X-Request-Id: <你的请求 ID>
 
 ## 8. 完整接入检查清单
 
-接收方：
+接收方（Omphalos）：
 
-- [ ] 端点为 `POST`，路径与插件 `endpoint` 配置一致
-- [ ] 生产环境使用 **https**（自签证书须装进 Bot 主机信任库；插件不支持自定义 CA）
-- [ ] **已实现鉴权**（静态 token / Bearer / 自定义头；**mTLS 不可用**）
-- [ ] **能生成随机 key 交给客户端使用**（用 `secrets` 等 CSPRNG，**不要用 `random`**）
-- [ ] **密钥放在请求头，不是 URL**；且头值必须是 ASCII
-- [ ] 返回 **2xx**（建议 202），且响应 P99 < 3 秒
-- [ ] **解析失败也返回 2xx**，不要用 4xx/5xx 表达"看不懂"
-- [ ] 解析用 `.get()` 防御，**不得假设每段都有 `available`**
-- [ ] **容忍未知字段与未知段**：不认识的字段/段一律忽略并**返回 2xx**（见 §2.1.1）
-- [ ] 对**跨主版本 schema** 明确选一种策略（A 照存 / B 拒绝），
-      并知道选 B 会导致**熔断且不自动恢复**
-- [ ] 理解这是 **at-most-once 有缺口**链路，**不依赖重试补数**
-- [ ] 指标用**窗口值**直接用，**不跨报文差分或累加**
-- [ ] `logs` 段的 `available: false` 渲染成"**未知**"而非 0（见 §2.4.1）
-- [ ] 对"连续多条 `available = 0`"与"采集失联"**单独告警**（比错误数更重要）
-- [ ] 请求体大小限制按 **MB 级**设置，放在网关层
-- [ ] **不记录原始报文**（含插件清单、哈希标识、技术栈版本）
-- [ ] 监控：按 `source.instance_id` 的 `last_seen` 静默告警
-- [ ] 容忍 `instance_id` 每次重启/重载变化（默认随机）
-- [ ] `instance_id` 全局唯一（两台 Bot 配同值会导致数据静默混同）
+- [ ] `POST /ingest` 与插件 `endpoint` 一致，生产链路使用 **TLS**，无重定向依赖
+- [ ] 管理后台为每个 client 生成独立 key，只返回一次的明文已安全交付
+- [ ] 按 key 绑定/认领 client，不信任 `instance_id` 作为授权身份
+- [ ] 业务拒绝、格式异常返回 **202**，但不写入正常业务数据；正常响应 P99 < 3 秒
+- [ ] 理解 **202 ≠ 持久化**；检查队列 `errors` / `drop`，不只看 HTTP 状态
+- [ ] 容忍未知字段/段；未知结构不硬解析为正常指标，不用 demo 的 401/400 代替生产策略
+- [ ] 同 client 同 `dedup_key` 不重复入库；不同 client 同键各自入库
+- [ ] `llm.summary` 不相加；非 partial delta 去重并校验覆盖后才相加；partial 不参与精确净消耗
+- [ ] `logs` 同时区分累计显示与同 epoch 已观测差分，不宣称区间真实总数
+- [ ] `available=false` 显示未知而不是 0；对长期不可用、失联单独告警
+- [ ] stale 阈值覆盖实际采集/推送间隔、耗时与网络裕量，不能短于正常推送周期
+- [ ] 请求体大小限制与实际报文容量匹配；不在日志中记录原始报文或令牌
 
-发送方（插件侧配置）：
+发送方（插件侧）：
 
-- [ ] `exporter.enabled = true` 且 `endpoint` 非空
-- [ ] **`collector.interval_seconds` 不为 0**（为 0 则永不外发，但 `/status` 仍显示 `active: true`）
-- [ ] 设置 `exporter.instance_id`（需跨重启追踪时，且必须唯一）
-- [ ] `exporter.interval_seconds` 与你的容量匹配（默认 300 会掩盖退避）
-- [ ] `exporter.timeout_seconds` 保持默认（调大会同步放大首轮退避）
-- [ ] 理解熔断需人工 `/telemetry reset-exporter`
+- [ ] `exporter.enabled=true`，配置 TLS `/ingest` URL、`X-Api-Key` 与有效 `auth_token`
+- [ ] 设置稳定且无敏感信息的 `exporter.instance_id`；不共用其他 client 的 key
+- [ ] 禁用不需要的本地 HTTP：`http_server.enabled=false`
+- [ ] `collector.interval_seconds > 0` 用于定时上报；默认采集 60s、推送 300s
+- [ ] `collector.collect_llm_delta=true`，接受初次/重载默认 5h 回扫的 partial 只作可见性
+- [ ] `source_timeout_seconds` 与查询负载匹配，日志自检/delta 超时要独立降级
+- [ ] HTTP 超时与退避设置合理；实际尝试失败不重放，熔断需人工 reset
+- [ ] 不上传真实配置、`docs/client-config` 导出物或 keys，备份亦按机密管理
+
+端到端验收（不能只凭客户端显示成功）：
+
+- [ ] 推送后等待后台消费，确认该 client 快照 `count` 增长、`last_seen` 更新
+- [ ] 查询真实 token/成本/日志值，核对原始区间、partial 与累计/观测差分口径
+- [ ] 检查队列 errors/drop 与未知/降级标记；验证 client 间去重隔离
+- [ ] 覆盖节流合并、实际失败不重放、重载 partial 与日志无基线场景
+
+Docker、systemd、nginx 和 TLS 配置需在目标环境另行部署与验收；
+本清单不是已完成部署或已通过联调的声明。
 
 ## 9. 内网部署建议
 
@@ -864,6 +755,7 @@ X-Request-Id: <你的请求 ID>
 | `duration_ms` | float | ✅ | 本次采集耗时（毫秒） |
 | `instance` | obj | ✅ | 进程信息（Python 版本、平台）。**无信封，恒可用** |
 | `llm` | obj | ✅ | LLM 请求统计（token / 缓存 / 成本 / 延迟）。内部各段有 `available` |
+| `llm_delta` | obj | ✅ | 显式区间增量；仅去重且确认非 partial 的有效段可计净消耗 |
 | `runtime` | obj | ✅ | watchdog / task_manager / stream_loop 统计。内部各段键是 `runtime.xxx` |
 | `plugins` | obj | ✅ | 已加载插件名清单（**部署信息，慎记日志**） |
 | `streams` | obj | ✅ | 聊天流。`running.count` = 当前活跃流；`bound_chatters.count` 只增不减 |
@@ -880,8 +772,209 @@ X-Request-Id: <你的请求 ID>
 |---|---|---|
 | `llm.summary.data.total_tokens` | 当**该时刻的窗口快照点**直接用/入库 | 每次推送累加进数据库（会重复计入 **60 倍**，倍数取决于 `window_hours` 与推送周期） |
 | `streams.bound_chatters.count` | 当**历史触达面**参考 | 当活跃度（**只增不减**，跑过 500 个群的 Bot 此刻也显示 500） |
-| `logs.data.error` | 当**累计值**入库画时间序列 | 跨报文相减求"新增错误数"（缺口链路，差分不可信） |
+| `logs.data.error` | 当**累计值**入库；同 epoch 有基线差分只能表达已观测增长 | 把缺口链路差分宣称为精确新增，或把累计非零当成当前仍在报错 |
 
-判断活跃度请用 `streams.running.count`；判断"有没有在报错"请用
-`logs.data.error` 的**绝对值**（并确认 `logs.available` 为 true）。
+判断活跃度请用 `streams.running.count`；累计 `logs.data.error > 0` 只能说明
+本次插件加载以来曾记录错误。判断近期增长须确认 `logs.available`、采样基线、
+重置与覆盖范围；未知不等于零，计数也不代表问题尚未解决。
+
+## 12. 可靠模式：telemetry-batch/2
+
+本节是显式 `delivery.mode="reliable_v2"` 的接入说明，与前述 legacy 路径分开。
+基于已批准的 [双方实施合同](../../../artifacts/telemetry-v2-contract.md) 和当前客户端源码，
+已完成本机隔离的双端联合检查，**不代表生产部署或生产环境验收已完成**；不修改核心 `src/`。
+
+### 12.1 启用与迁移
+
+- 默认仍是 legacy + `exporter.enabled=false`。v2 需同时选择模式、开启外发，
+  配置 `delivery.server_url`（HTTPS origin/代理前缀，不含 `/ingest` 后缀）与有效凭据。
+  HTTP 仅接受 loopback；禁止 URL 内嵌凭据、query/fragment，不跟随重定向。
+- v2 目前仅使用 `exporter.auth_header_name` + `exporter.auth_token`，默认头 `X-Api-Key`；
+  不读取 `auth_headers`。旧 endpoint、外发周期、熔断配置不驱动可靠路径。
+  参数的精确类型、默认值、范围与可复制占位示例见 [`PARAMETERS.md` §8](PARAMETERS.md#8-delivery-显式可靠模式)。
+- 重载时先停止旧 Hub/在途任务，v1/v2 互斥；不会静默向旧 `/ingest` 降级，也不会迁入旧待发聚合。
+  首次读取当前源 ID 上界作基线，**不上传此前历史**。源初始不可用时先标 unknown/unavailable，
+  待源可读再取当时基线，不能把这段期间说成完整覆盖。
+- 默认 Spool 为工作目录下 `data/telemetry_exporter/outbox.sqlite3`。切换模式、换路径或重建源前
+  必须核对未 ACK 数据；关闭 v2 不等于排空队列，legacy 也不会代发可靠批。
+
+### 12.2 身份、来源与保密边界
+
+- 服务端以有效 API key 解析 `client_id`，不接受 body 中伪造的 client 身份。
+  `stream_id` / `source_epoch` 为持久的小写标准 UUID；`seq` 从 0 开始，
+  `batch_id="{stream_id}:{seq}"`，`record_id="{source_epoch}:{source_record_id}"`。
+  记录唯一性是 `(client_id, source_epoch, source_record_id)`，不能靠换 stream 重计。
+- source epoch 与源游标在 Spool 中持久化，普通重启或换 key 不重置。
+  当前检测到源 ID 倒退会停在 `source_state="reset_required"` 并标覆盖异常，
+  **不自动换 epoch**；源重建/接管须人工核查，当前没有自动重建管理入口。
+- **模型标识保留真实值**：`model_id` 来自实际 `model_identifier`，`model_name` 保留，
+  `identity_mode="plain"`，不受旧 `expose_model_identity=false` 的哈希设置支配。
+  当前 `provider_id=null`：核心 `api_provider` 是 base URL，不能当作安全供应商别名。
+- 本次“发起服务/调用功能”指 **`request_name`（请求名称）**，与 WebUI 使用同一源字段；
+  已随逐请求明细采集、上报、持久化并展示。动态请求名沿用脱敏规则，常量命名局限见 README。
+- `origin_plugin` / `origin_service` / `origin_component` 是独立的精确组件归属信息；
+  当前源无可信来源列，因此均为 `null`，`attribution_status="unknown"`。
+  不从 request_name 或任意 metadata 猜来源；这组字段未知不等于本次请求名称功能未完成。
+- payload 禁止 prompt、response、日志正文、API key、供应商私有 URL 和内部路径；
+  明细/模型标识必须走服务端受管理员 session 鉴权的逐条查询，不能由旧公开 API 旁路泄露。
+
+### 12.3 固定观察窗与计量事实
+
+anchor 为 UTC 整秒且被 300 整除；`window_start=anchor+seq*300`，
+`window_end=window_start+300`，半开区间 **`[start,end)`**。
+记录以 Spool 采样事务的 `observed_at_ms` 归窗，不以源 timestamp 作为请求开始时间回填。
+`request_recorded_at_ms` 仅是源记录时间；迟到提交归后续观测窗口。
+采样周期可配置，**不能改变 300s 窗口或合并跨窗明细来绕过容量限制**。
+
+content 字段为 `protocol`、`stream_id`、`source_epoch`、`seq`、`batch_id`、
+`window_start`、`window_end`、`payload`；payload 有且仅有：
+
+| 字段 | 含义 |
+|---|---|
+| `semantic` | 固定 `committed_records_since_observation`，不是请求时间账单 |
+| `records_complete` | true 表示该批**已观察**明细全部带齐，不保证源零遗漏 |
+| `coverage` | `{status: complete/partial/unavailable, reasons: [短code]}`；首次 partial_start、重启、源失败/缺口均须保留 |
+| `request_records` | 完整明细，按 source_record_id 排序，不做 Top-N 截断 |
+| `aggregate_rows` | 同一批明细的 window/model/origin 三维完整聚合，不是第二份消耗 |
+| `snapshot_metrics` | 白名单安全状态快照；当前保留 runtime/streams/logs/plugins/events/instance 与 llm.summary，不带旧分组/recent 或任意正文 |
+
+明细含稳定 ID、模型/来源、请求名、成功/异常类型、延迟毫秒、retry_count、is_streaming、
+输入/输出/总 token、缓存 read/miss/write、cost/currency 与质量标记。
+`source_record_granularity="source_record"`，不能把 retry_count 虚构成逐 attempt 记录。
+当前 `usage_status` / `cache_usage_status` 均为 `legacy_ambiguous`，
+`cache_metric_basis="read_plus_miss"`；未知字段保留 null，不把核心默认 0 当作供应商可靠报告的 0。
+cost 为非负规范十进制字符串或 null，currency 当前为 null，不当作跨币种账单。
+
+聚合由同批记录计算，任何参与值未知时该项合计为 null；真实空集合计数/token/延迟为 0、cost 为 "0"。
+window key 为 `all`，model/origin key 为维度值的规范 JSON 数组字符串，row_id 为维度/key 的 SHA256。
+服务端须重算核对全部聚合，**不能把聚合再加到明细上**；ratio 应由兼容的有效分子分母派生。
+快照中的窗口 summary 与累计 logs 仍不可跨批直接累加；源不可用的空批不是完整零用量。
+可靠投递不补造源缺口，也不是精确计费保证。
+
+### 12.4 注册与单写者
+
+`POST /ingest/v2/streams` 注册 `{protocol,stream_id,source_epoch,anchor,window_seconds:300,writer_id,owner_token}`。
+Spool 初建时生成 256bit 随机 owner token，私有持久化；writer_id 每次运行时启动生成，
+同次注册重试沿用，不能收到 fenced 后换 ID 抢回。
+
+服务端注册回传绑定字段、`fence_term`、`next_expected_seq`、`applied_through_seq` 和 `limits`。
+同 owner/同 writer 幂等；同 owner 的显式新 writer 登记增加 term 并围栏旧 writer；
+旧 writer 重放不得复活，不同 owner/绑定冲突必须人工处理。
+后续数据写入带 client 鉴权头以及 `X-Telemetry-Owner`、`X-Telemetry-Writer`、`X-Telemetry-Fence`。
+回执 GET 同样需要 client/owner 鉴权；客户端发送当前 writer headers。
+
+本地进程排他锁是第一道防线，服务端持久 fencing 是第二道。
+复制同一 Spool 秘密并主动启动两个实例仍可能互相围栏，必须报警处理；
+**没有租约过期抢占或心跳续租计量资格**。密钥、owner、session、challenge 不能写日志。
+
+### 12.5 编码、上传与 limits
+
+canonical JSON 为 `json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')`，
+不含 BOM/换行，拒绝重复键/未知字段/浮点/NaN/Infinity；时间和计数是整数，排除 bool，
+跨语言安全上限 `2^53-1`。SHA256 为小写 64 位十六进制，覆盖**完整 content 字节**，不是仅 payload。
+冻结的字节与摘要落盘后重试不能重写。
+
+| 请求 | 接入含义 |
+|---|---|
+| `POST /ingest/v2/batches` | 小批 `{content, payload_sha256}` |
+| `PUT /ingest/v2/streams/{stream_id}/batches/{seq}/manifest` | 声明 content 大小、整体摘要及按序分片长度/摘要 |
+| `PUT .../parts/{index}` | 连续切片的原始字节，`application/octet-stream`；同片幂等，不同内容冲突 |
+| `POST .../commit` | `{payload_sha256}`；完整拼接、核验后才可产生整批 stored 回执 |
+| `GET .../receipt` | 对账回执；incomplete/missing_parts/404 都不是 ACK |
+
+当前客户端上限：单请求 1 MiB、单片 256 KiB、整批 64 MiB、最多 256 片、manifest 32 KiB。
+注册 `limits` 的 `single_bytes` / `part_bytes` / `max_content_bytes` / `max_parts` / `manifest_bytes`
+与这些上限**取较小值**，不能无限扩大。服务器等待池/准入容量是接收端配置，不是插件 delivery 字段。
+当前上传重试可重新发送 manifest 和全部分片再 commit，不依赖缺片查询优化；
+part receipt **不允许**回收任何整批未确认内容。
+超限进入 HELD/容量背压并通过状态告警；不截明细、不改已冻结内容，不扩大窗口。
+
+### 12.6 stored ACK 不等于 applied
+
+整批只有 HTTP **200/201** 且 JSON 回执匹配以下全部字段才确认：
+`protocol`、`stream_id`、`seq`、`batch_id`、`payload_sha256`、
+`status=stored|already_stored`、`ordering_state=applied|waiting_predecessor|pending_apply`、
+`applied_through_seq`、`missing_expected_seq`（可 null）。
+
+- **stored 才是客户端回收条件，不等 applied**。服务端必须在批次/staging/身份占用/receipt 的
+  WAL + FULL 事务提交后才回执；客户端校验后在 Spool 事务中登记 ACK 并回收 content，保留回执元数据。
+- B 先到可以 stored，但 `waiting_predecessor` 等 A；不能以最大 seq 推进应用水位。
+  后台依序原子应用明细/聚合/游标，缺一 client 的批不能堵其他 client。
+- 同 seq/hash 重传返回既有回执；不同 hash 冲突。同一记录跨批重复占用须拒绝，不能吞明细再照加聚合。
+  stored 未 applied 的内容/去重身份不能 TTL 清理，接收端重启须恢复未应用工作。
+- **202、204、HTML、缺字段/身份或 hash 不匹配、3xx 均不确认**，客户端保留批次。
+  禁止“解析失败也 2xx”的 legacy 接收策略；旧 `/ingest` 的 202 永远不是 v2 ACK。
+
+| 情况 | 当前客户端动作 |
+|---|---|
+| 429 / 5xx / 断网 / 总超时 | 持久记录批次尝试与下次重试时间；指数退避抖动，尊重更长 Retry-After；不按旧失败次数熔断 |
+| 401 / 403 或缺少/非法本地凭据 | 共享凭据暂停，数据与心跳都停发；保留 Spool；需人工重试已加载凭据 |
+| 409 / 410 / 413 / 422，或本地批次/容量协议校验失败 | 对应批/注册 HELD，内容不变；需核查，不能自动删除/跳 gap |
+| writer_fenced / server_fenced | 暂停并保留相关批，不能自动换 writer 抢回 |
+| 其他非 ACK 响应（含 202/3xx/404）或回执格式不匹配 | 保留数据、按重试路径处理，不跟随跳转、不降级 v1 |
+
+注册的重试等待在运行时内存，批次重试状态持久化；崩溃后的 inflight 批恢复待发，
+仍用同一冻结内容。本地 ACK/退避写回遇短暂锁错误时保留自有结算责任，下一 tick 优先重试；
+不得把未结算 inflight 永久遗忘，也不扫描抢占其他正常在途任务。
+HELD 批不会自动解除，但不阻止其他可发送批被 stored；
+接收端仍可能因缺前序而等待应用。
+
+### 12.7 独立 nonce 心跳
+
+流注册后，`POST /ingest/v2/heartbeat/session` 获取 session/challenge，
+**握手本身不刷新 alive**。`POST /ingest/v2/heartbeat` 使用一次性 challenge、单调 heartbeat_seq、
+当前样本与 writer headers；服务端验证未用/未过期 nonce 后才刷新接收时间并返回下一 challenge。
+默认 **30s 周期 / 120s TTL**；心跳总 HTTP 截止默认/最大 5s，数据每请求默认/最大 10s。
+
+- 心跳有独立 task、HTTP 连接池/信号量，只读取轻量状态缓存，**不等源查询、Spool I/O、批次上传或应用**。
+  仍需有效注册/凭据/writer；独立不是绕过鉴权围栏。
+- 不入 Spool、不重放旧样本。响应丢失、session/nonce 过期或明确 409 时重新握手；
+  旧 nonce 不能刷新 alive。fenced 则暂停，不重建 writer 自动夺回。
+- health 中 watchdog/loop/collector 的 bool/null 表示各自已知状态，null 不是 healthy。
+  watchdog/loop 缓存按本地单调时钟在120秒后过期为null；source reset后仍走轻量内存状态刷新，
+  不能因明细暂停而永远发送旧true。collector_running指任务仍存活（含休眠），不是正在执行查询。
+  delivery 只带 outbox 批数/字节、最旧未 ACK 时间、最近观察窗与缓存 applied 水位。
+- 服务端重启后 current alive 应为 unknown/reconnecting，不能把历史接收记录当实时存活。
+  历史写入失败影响历史 coverage，不应改写计量账；服务端整体不可达时客户端状态为未知。
+
+### 12.8 受权管理查询与告警
+
+接收端管理面提供 `/admin/api/v2/clients/{id}/requests`、`/aggregates`、`/batches`、`/delivery`，
+**每次查询须校验管理员 session 与 client 访问边界**，尤其逐条明细和真实模型标识。
+这些是接收端 API，**不是插件本地新增路由**。必须读取持久表并分页；页大小不超过 200，
+使用服务端返回的 cursor/分页信息继续，不把一次请求当全量。
+
+管理列表使用 **`data` / `meta` 信封**；request 项的业务明细位于 **`data[].record`**，
+aggregate 项的指标位于 **`data[].aggregate`**，不能假定是平铺记录或 `items` 顶层键。
+具体 cursor、窗口/模型/来源过滤参数与 meta 字段以接收端当前 API 为准；
+这里仅说明接入方向，不复制服务端实现或编造未核对的参数名。
+来源 unknown 与质量标记必须和真实记录同时展示；查询 applied 事实时要另查 batch/delivery，
+不能因已 stored 但尚待前序的记录未进入应用视图就判定丢失。
+
+客户端 `/status` / Service / 命令的结构见 [`API.md` §2.5.1](API.md#251-可靠模式的-delivery-状态)。
+对 overcapacity、held_batches、最旧未确认时间、凭据暂停、fenced、source_reset_required 告警。
+`/telemetry reset-exporter` 仅人工调用 `resume_credentials`：不解围栏/HELD，不自动读取新 key，
+不代表发送已经恢复。实际改 key 需重载，并保留同一 Spool/source epoch。
+
+Spool 默认预算 512 MiB，预留 16 MiB 给 ACK/回收事务；实际写连接 WAL + FULL、排他进程锁。
+超容量保持现有数据并背压，不删除未 ACK 内容；底层物理满盘下不能保证还能写回执。
+数据库、WAL/SHM、锁文件及备份按私密运行数据管理，含 owner 秘密和真实模型信息；
+Windows 须自行配置 ACL，不能把 POSIX mode 当作跨平台权限保证。
+清理/迁移前先停写并核对未 ACK 和服务端待应用数据，禁止删库“复位”、在线克隆或自动跳 gap。
+当前没有自动 owner 轮换、源 epoch 重建、毒批解除或流退役管理流程。
+
+### 12.9 接入验收清单（待实际验证，不是完成记录）
+
+- [ ] 丢 ACK、断网与进程重启后同内容重传，stored 才本地 ACK；202/HTML/错误身份不得确认
+- [ ] 同 hash 幂等、异 hash 冲突、记录跨批占用拒绝；B 先 stored 等 A 后应用，其他 client 不被阻塞
+- [ ] 分片缺失/重传/commit，接收端未完整 part 被回收后可重传；仅分片回执不释放客户端整批
+- [ ] 观察窗 300s、首次 partial、有效零窗与 unavailable 分开；完整明细与各维度聚合逐项核对
+- [ ] WAL/FULL 与事务前后崩溃恢复、Spool 超限背压；没有未 ACK 删除或 source 水位先行
+- [ ] 持久重试、401/403 暂停、409/422 HELD、fencing 不自动抢回；源倒退不自动换 epoch
+- [ ] 源/上传/应用阻塞时独立心跳仍可工作；旧 nonce 不刷新 alive，重启后历史不冒充实时状态
+- [ ] 逐请求分页 data/meta 和 record/aggregate 嵌套真实可查；真实模型 ID 与 unknown 来源仅在受权管理面可见
+- [ ] 无 prompt/response/logbody/key/private URL 泄漏；保留 README 所列 Router ERROR 与退出末尾日志计数限制
+
+可靠模式不消除核心未排空日志事件任务的退出警告，也不消除冷启动重复 Router 挂载 ERROR；
+这些是遗留框架边界，与新增可靠批次/心跳能力分开验收。
 

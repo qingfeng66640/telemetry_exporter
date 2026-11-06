@@ -74,5 +74,6 @@ class TelemetryService(BaseService):
             },
             "registry": hub.registry.stats(),
             "exporter": hub.exporter.status(),
+            "delivery": hub.delivery_status(),
             "http_prefix": hub.http_prefix,
         }

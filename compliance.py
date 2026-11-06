@@ -83,7 +83,8 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
         ),
         planned_api="llm_api 提供已提交记录游标、分页统计及覆盖缺口标记",
         location=(
-            "plugins/telemetry_exporter/delta_collector.py"
+            "plugins/telemetry_exporter/delta_collector.py, "
+            "plugins/telemetry_exporter/v2_source.py"
         ),
         import_module="src.kernel.llm",
     ),
@@ -146,7 +147,10 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
         ),
         planned_api="plugin_api 暴露后台任务调度入口（create_task）",
         location=(
-            "plugins/telemetry_exporter/registry.py"
+            "plugins/telemetry_exporter/registry.py, "
+            "plugins/telemetry_exporter/hub.py, "
+            "plugins/telemetry_exporter/v2_runtime.py, "
+            "plugins/telemetry_exporter/v2_heartbeat.py"
         ),
         import_module="src.kernel.concurrency",
     ),
