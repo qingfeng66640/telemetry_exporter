@@ -73,6 +73,21 @@ class NonCompliantReference:
 #: 全部不合规引用。``compat.py`` 只允许从这里取，禁止在业务代码里裸 import 框架内部模块。
 NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
     NonCompliantReference(
+        key="llm.delta_queries",
+        module="src.kernel.llm.stats.collector",
+        symbol="get_llm_stats_collector()._db.execute_read() / "
+        "llm_requests.id / sqlite_sequence.seq",
+        reason=(
+            "观测增量需要已提交记录ID水位和有界分页统计读取，"
+            "llm_api仅暴露滑动窗口查询，没有提交水位或一致性批量读取出口"
+        ),
+        planned_api="llm_api 提供已提交记录游标、分页统计及覆盖缺口标记",
+        location=(
+            "plugins/telemetry_exporter/delta_collector.py"
+        ),
+        import_module="src.kernel.llm",
+    ),
+    NonCompliantReference(
         key="runtime.watchdog",
         module="src.kernel.concurrency.watchdog",
         symbol="get_watchdog().get_stats()",
@@ -130,7 +145,9 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
             "任何 *_api 模块暴露给插件；此处按合规要求使用内部模块"
         ),
         planned_api="plugin_api 暴露后台任务调度入口（create_task）",
-        location="plugins/telemetry_exporter/registry.py",
+        location=(
+            "plugins/telemetry_exporter/registry.py"
+        ),
         import_module="src.kernel.concurrency",
     ),
     NonCompliantReference(
@@ -160,23 +177,6 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
 #: 这类引用同样不合规（框架未通过受治理的 API 暴露该能力），
 #: 同样必须登记，��不能因为「没写 import」就假装合规。
 NON_COMPLIANT_SYMBOLS: tuple[NonCompliantReference, ...] = (
-    NonCompliantReference(
-        key="llm.delta_queries",
-        module="src.kernel.llm.stats.collector",
-        symbol="get_by_time_range() / get_request_name_window_summary()",
-        reason=(
-            "采集区间增量需要按**显式时间范围**聚合 LLM 请求，"
-            "但插件 API 层（llm_api）只暴露了 6 个滑动窗口版函数，"
-            "没有提供带 start_ts/end_ts 的区间查询出口"
-        ),
-        planned_api=(
-            "llm_api 导出 get_llm_stats_by_time_range() 与 "
-            "get_llm_stats_by_model_time_range()，"
-            "或直接提供按区间的增量统计接口"
-        ),
-        location="plugins/telemetry_exporter/delta_collector.py",
-        import_module="src.kernel.llm",
-    ),
     NonCompliantReference(
         key="logs.event_subscription",
         module="src.kernel.logger",

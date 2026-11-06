@@ -14,9 +14,9 @@
 - 没有 `telemetry_api` —— 插件无法合规读取 `src/kernel/telemetry/` 的事件与运行统计。
 - 没有受治理的 HTTP 上报 API —— 插件无法合规向外部端点推送数据。
 
-因此本插件在**四个文件**上必须直接 import 框架内部模块才能工作
+因此本插件在**五个文件**上必须直接 import 框架内部模块才能工作
 （`compat.py` 取数、`registry.py` 后台调度、`router.py` 鉴权、
-`plugin.py` 路由签名），另有**一处**引用了框架内部的事件名常量
+`plugin.py` 路由签名、`delta_collector.py` 已提交记录查询），另有**一处**引用了框架内部的事件名常量
 （`log_counter.py` 的 `LOG_OUTPUT_EVENT`）。
 **这些引用已全部集中登记，并逐项标注了「将来应由哪个 API 补齐」。**
 
@@ -37,6 +37,7 @@
 | 6 | `scheduling.task_manager` | `src.kernel.concurrency` | `src.kernel.concurrency.task_manager` | `get_task_manager().create_task()` | `registry.py` | `plugin_api` 暴露 `create_task` |
 | 7 | `router.signature` | `src.core.components.types` | 同左 | `ComponentType` / `build_signature()` | `plugin.py` | `router_api` 直接返回 `{完整签名: Router 类}` |
 | 8 | `logs.event_subscription` | *（无 import，见下）* | `src.kernel.logger` | `LOG_OUTPUT_EVENT` | `log_counter.py` | `log_api` 导出事件名常量或提供 `get_log_level_counts()` |
+| 9 | `llm.delta_queries` | `src.kernel.llm` | `src.kernel.llm.stats.collector` | `get_llm_stats_collector()._db.execute_read()` / `llm_requests.id` / `sqlite_sequence.seq` | `delta_collector.py` | `llm_api` 提供已提交记录游标与有界分页查询（待补） |
 
 > 「代码 import 的模块」是 import 语句**字面**写出的路径，「符号定义于」是符号
 > 真正所在的子模块。两者不同是因为 `from src.kernel.concurrency import get_watchdog`
@@ -60,7 +61,8 @@
 前三条收敛在 [`compat.py`](compat.py)，第 6 条收敛在 [`registry.py`](registry.py)，
 第 4、5 条收敛在 [`router.py`](router.py)，第 7 条收敛在 [`plugin.py`](plugin.py)，
 第 8 条收敛在 [`log_counter.py`](log_counter.py)。
-**其他模块不得裸 import 框架内部模块。**
+第 9 条收敛在 `delta_collector.py`，实际导入 `src.kernel.llm` 并使用私有数据库读取出口。
+**未登记模块不得裸 import 框架内部模块。**
 
 `test_docs_consistency.py::test_all_framework_internal_imports_are_registered`
 用 AST 扫描全部 `*.py`，任何未登记的 `src.*` 裸 import 都会让测试失败。

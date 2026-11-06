@@ -256,9 +256,17 @@ class IdentifierMasker:
             脱敏后的新字典（不修改入参）
         """
 
-        out = dict(row)
+        out = self.mask_model_identity(row)
         if "request_name" in out:
             out["request_name"] = self.mask_request_name(out["request_name"])
+        if not self.expose_model:
+            for field_name in ("model_identifiers", "model_names", "base_urls"):
+                if field_name not in out:
+                    continue
+                values = out.pop(field_name)
+                if not isinstance(values, (list, tuple, set)) or not all(isinstance(v, str) for v in values):
+                    raise TypeError("model identity collection must contain strings")
+                out[f"{field_name}_hash"] = sorted(self.mask_id(value) for value in values)
         return out
 
     def mask_by_stream_row(self, row: dict[str, Any]) -> dict[str, Any]:

@@ -375,7 +375,11 @@ class TelemetryCollector:
         # 订阅可能被框架的 build_subscription_map() 静默清空，
         # 那会导致计数恒为 0 而界面看起来正常。采集前做一次存活检查。
         try:
-            active = await subscriber.ensure_active()
+            active = await asyncio.wait_for(subscriber.ensure_active(), timeout=self._timeout)
+        except asyncio.TimeoutError:
+            if registry is not None:
+                registry.record("logs.event_subscription", False)
+            return _unavailable(f"timeout after {self._timeout}s")
         except Exception as exc:
             logger.warning(f"日志计数订阅自检失败，本段降级: {type(exc).__name__}: {exc}")
             if registry is not None:
@@ -419,7 +423,9 @@ class TelemetryCollector:
         if collector is None:
             return _unavailable("delta collection disabled")
         try:
-            return await collector.collect()
+            return await asyncio.wait_for(collector.collect(), timeout=self._timeout)
+        except asyncio.TimeoutError:
+            return _unavailable(f"timeout after {self._timeout}s")
         except Exception as exc:
             logger.warning(f"增量采集失败，本段降级: {type(exc).__name__}: {exc}")
             return _unavailable(exc)

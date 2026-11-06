@@ -26,6 +26,7 @@ import httpx
 from src.app.plugin_system.api.log_api import get_logger
 
 from .config import TelemetryExporterConfig
+from .delta_buffer import PendingDelta
 
 logger = get_logger("telemetry_exporter.exporter")
 
@@ -305,6 +306,9 @@ class TelemetryExporter:
         self._paused = False
         self._inflight = 0
         self._inflight_lock = asyncio.Lock()
+        self._pending_delta = PendingDelta()
+        self._latest_snapshot_at: float | None = None
+        self._attempted_snapshot_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -357,9 +361,9 @@ class TelemetryExporter:
         ``dedup_key`` 供接收方做防御性去重（同一份快照在极端情况下
         可能被重复投递，例如网络层重传）。
 
-        ⚠️ **插件不做任何重放**：失败即丢弃该快照，下一次推送携带的
-        是一份全新采集的数据（见 ``hub.collect_once``：每次都重新
-        ``collector.collect()``）。因此整条链路是
+        ⚠️ **插件不做失败重放**：HTTP post 开始即消费对应增量，失败也不回填。
+        尚未到推送时机的采集段合并为一个有界聚合；滑动窗口段仍取最新快照。
+        首段/重载段保持 partial，接收端不能将其计入精确净消耗。因此链路仍是
         **at-most-once 且有缺口**，接收方**不能**依赖重试补数据，
         指标计算必须容忍缺口、不要跨报文做差分。
 
@@ -392,6 +396,14 @@ class TelemetryExporter:
 
         return self._instance_id
 
+    @staticmethod
+    def _snapshot_time(snapshot: dict[str, Any]) -> float | None:
+        """仅使用合法采集时间做身份水位，避免旧key承载并消费新的pending。"""
+        value = snapshot.get("collected_at")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return float(value)
+        return None
+
     async def send(self, snapshot: dict[str, Any]) -> bool:
         """发送一次快照。
 
@@ -402,6 +414,16 @@ class TelemetryExporter:
             是否发送成功
         """
 
+        stamp = self._snapshot_time(snapshot)
+        if stamp is not None:
+            if self._latest_snapshot_at is not None and stamp < self._latest_snapshot_at:
+                return False  # 旧快照不能用旧去重键冲走更新的待发段。
+            self._latest_snapshot_at = stamp
+        # 先接收采集段再检查发送条件：节流、退避、熔断和在途跳过都不是
+        # HTTP 尝试，不能丢弃尚未发送的用量。缓冲只保留一个有界聚合。
+        self._pending_delta.add(snapshot.get("llm_delta", {}))
+        if stamp is not None and self._attempted_snapshot_at is not None and stamp <= self._attempted_snapshot_at:
+            return False  # 同毫秒新段仍保留，等待拥有新去重键的下一份快照。
         if not self.active:
             logger.debug("外发未启用或未配置端点，跳过发送")
             return False
@@ -458,7 +480,6 @@ class TelemetryExporter:
         # 也不置 _paused —— 于是每轮采集无限重试，而 /status 看起来一切正常。
         # 这与"永久静默"是同一类问题，只是换了个入口。
         try:
-            payload = self._build_payload(snapshot)
             # Content-Type 由本插件固定：body 恒为 JSON。若允许 auth_headers 覆盖，
             # 用户误配成 text/plain 会让接收端返回 415/400，而日志只显示状态码，
             # 极难定位。因此同名头一律剔除并告警。
@@ -501,6 +522,19 @@ class TelemetryExporter:
             headers = {"Content-Type": "application/json", **auth}
 
             async with httpx.AsyncClient(timeout=self._config.timeout_seconds) as client:
+                # 直到请求开始前才选定并消费待发段；此前构造失败仍保留。
+                # peek/build/consume 之间无 await，之后到来的采集会进入新段。
+                stamp = self._snapshot_time(snapshot)
+                if stamp is not None and self._latest_snapshot_at is not None and stamp < self._latest_snapshot_at:
+                    return False  # 客户端进入期间到达了新快照，保留pending供新身份发送。
+                outgoing = snapshot
+                pending = self._pending_delta.peek()
+                if "llm_delta" in snapshot or pending["available"]:
+                    outgoing = {**snapshot, "llm_delta": pending}
+                payload = self._build_payload(outgoing)
+                self._pending_delta.consume()
+                if stamp is not None:
+                    self._attempted_snapshot_at = stamp
                 response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
         except Exception as exc:
