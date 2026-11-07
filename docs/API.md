@@ -50,8 +50,8 @@ X-API-Key: <你的密钥>
 Header 名由框架 `security/__init__.py` 的 `_API_KEY_HEADER_NAME` 决定。
 
 **关键行为**：当核心配置 `config/core.toml` 的 `[http_router].api_keys`
-为**空列表**时，框架的 `_validate_api_key` 会**拒绝所有请求**
-（返回 503/403，日志提示「服务未配置 API 密钥」）。
+为**空列表**时，框架的 `_validate_api_key` 会**拒绝所有请求**并返回 **401**
+（日志提示「服务未配置 API 密钥」）。提供了密钥但不在列表中则返回 **403**。
 
 因此本插件的挂载策略是：
 
@@ -69,9 +69,9 @@ Header 名由框架 `security/__init__.py` 的 `_API_KEY_HEADER_NAME` 决定。
 `http_server.cors_origins` 为空列表（默认）→ **不挂载 CORS 中间件**，
 浏览器跨域请求会被同源策略阻止。非空时仅放通白名单内的 origin。
 
-> ⚠️ **不要填 `["*"]`**。插件不会拦截它——该值会被原样透传给框架的
-> `CORSMiddleware(allow_origins=["*"], allow_credentials=True)`，
-> 等同于**放通全部来源**。请显式列出可信 origin。
+> ⚠️ **不要填 `["*"]`**。插件会**丢弃**该项并记录 warning，不会把它传给框架的
+> `CORSMiddleware`；只填 `["*"]` 时等价于不挂载 CORS，不放开任何来源。
+> 需要跨域时请显式列出可信 origin。
 >
 > 另注意 CORS 只约束浏览器；curl / 服务端请求不受影响。
 > 它不是访问控制手段——鉴权请用 `require_auth`。
@@ -160,8 +160,8 @@ ok               = not (scheduler_stale or scheduler_dead)
 |---|---|
 | `enabled=false` | **正常**——`interval_seconds=0` 表示有意禁用定时采集 |
 | `age=null` | 正常——插件刚加载，尚未完成首次采集 |
-| `scheduler_dead=true` | 循环已退出，历史上曾正常采集过 |
-| `scheduler_stale=true` | 循环还在跑，但长期没成功采集（DB 卡死等） |
+| `scheduler_dead=true` | 循环已退出；只证明历史上结束过采集尝试，**不代表成功** |
+| `scheduler_stale=true` | 距上次采集尝试过久；只说明停滞，**不保证循环仍在运行**，可与 dead 同时成立 |
 
 > 探针应直接读 `ok` / `scheduler_dead` / `scheduler_stale`，
 > 不必自己算时间戳差值。
@@ -253,8 +253,9 @@ ok               = not (scheduler_stale or scheduler_dead)
 { "collected": false, "reason": "on-demand collect disabled by config" }
 ```
 
-**响应 200（鉴权通过但采集异常）**：外层已捕获并记录，返回体同上；
-`collect()` 内部各段独立降级，**不会**因此失败。
+**采集异常**：单个数据源失败通常降级为 `available: false` 并仍返回 200；
+但**整次采集抛出异常时端点没有兜底**，异常会继续向框架传播（可能成为 5xx），
+不会返回上面的禁用响应体。调用方必须同时处理非 2xx。
 
 ### 2.4 `GET <prefix>/history`
 
@@ -280,8 +281,9 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 详细运行状态。含外发器诊断信息。
 
-> 与 `/health` 的隔离只降低被探测概率，**不构成真正的安全边界**——
-> 两者共用同一套鉴权策略。鉴权开启时二者等价。
+> `/status` 与 `/health` 的鉴权策略**不同**：`/health` 始终免鉴权，
+> `/status` 与其余敏感端点一样挂载鉴权依赖。未开启鉴权时二者都可匿名访问；
+> 路径分离本身不构成安全边界。
 
 **请求**：无参数。
 
@@ -406,7 +408,12 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 ## 3. 快照数据结构
 
-`snapshot` 是所有端点共用的核心结构。**当前顶层有 12 个键**；调用方仍须容忍新增字段：
+`snapshot` 是所有端点共用的核心结构。**正常情况下顶层有 12 个键**；调用方仍须容忍新增字段。
+
+> ⚠️ **v2 源重置后是精简快照**：检测到 `source_reset_required` 时插件只采集内存健康，
+> `/snapshot`、`/history` 与 Service 返回值可能只有 `runtime`、`llm` 两个键，
+> **不含 `schema_version`、`collected_at`、`streams` 等**。消费方必须按键存在性判断，
+> 不能无条件索引正常快照字段。
 
 ```json
 {
@@ -474,11 +481,13 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 ### 3.1.1 数值字段可能为 `null`
 
-所有 `float` 字段声明为 `float | null`。
+`float` 字段可能为 `null`，语义是"未知或超出可表示范围"。
 
 原因：JSON 规范（RFC 8259）**不允许** `NaN` / `Infinity`。
-插件在发送前会把它们统一编码为 `null`（语义为"未知/超出可表示范围"），
-以保证报文能被 Go / Java / C# / Rust 等严格解析器接受。
+**legacy 外发与 `/telemetry` 命令输出**会先把非有限数编码为 `null`，
+以保证报文能被 Go / Java / C# / Rust 等严格解析器接受；
+**本地 HTTP 端点没有这一层统一清洗**，返回对象仍可能含非有限数，
+严格 JSON 解析器可能拒绝它。跨进程消费请优先读外发报文，或自行容错。
 
 > ⚠️ **接收端必须判空**：Go 的 `float64` 会把 `null` **静默变成 0**，
 > 而 C#/Rust 的非空字段会直接抛异常。
@@ -488,7 +497,7 @@ ok               = not (scheduler_stale or scheduler_dead)
 `{"available": true, "count": 0, "names": []}` 是合法的「确实没有」，
 要与 `available: false`（"不可用"）区分开。
 
-### 3.1.3 `reason` 只含异常类型名
+### 3.1.3 `reason` 是安全公开标识
 
 `reason` **会随快照外发并出现在 `/status`、`/telemetry` 命令与聊天记录中**，
 因此它**不包含原始异常文案**——原始文案（如
@@ -501,6 +510,10 @@ ok               = not (scheduler_stale or scheduler_dead)
 | 取数抛异常 | `"OperationalError"`（**仅异常类型名**） |
 | 脱敏抛异常 | `"masking failed"` |
 | `runtime.*` 不可用 | `"unavailable"` |
+
+`reason` 不保证是异常类型名：超时、禁用、源重置等会使用固定短字符串
+（如 `timeout after 5.0s`、`source_reset`），只有异常分支才用类型名。
+无论哪种形态都**不含异常原文**。
 
 > 详细错误（含异常原文）只写入**本地日志**，不随报文出境。
 > 排障时请看 Bot 日志中 `遥测采集失败:` 开头的行。
@@ -538,7 +551,7 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `window_hours` | int | 统计窗口小时数 |
+| `window_hours` | float | 统计窗口小时数，可为小数（如 `0.5`） |
 | `total_requests` | int | 窗口内总请求数 |
 | `success_count` / `error_count` | int | 成功 / 失败数 |
 | `success_rate` | float | 成功率，`0.0`–`1.0` |
@@ -557,10 +570,11 @@ ok               = not (scheduler_stale or scheduler_dead)
 | `total_cache_hit_tokens` | 缓存命中 token |
 | `total_cost` / `avg_latency` | 成本与延迟 |
 
-**模型标识字段已被脱敏**：默认（`expose_model_identity = false`）下
-`model_name` / `model_identifier` / `api_provider` 被移除，替换为
-`model_name_hash` / `model_identifier_hash` / `api_provider_hash`
-（形如 `h_` + 16 位十六进制）。
+**模型标识字段的脱敏取决于两个开关**。`expose_model_identity = false`（默认）时，
+`model_name` / `model_identifier` / `api_provider` 被移除并替换为
+`model_name_hash` / `model_identifier_hash` / `api_provider_hash`；
+但**只有 `hash_identifiers = true`（默认）时这些 `*_hash` 才是哈希**。
+若关闭 `hash_identifiers`，`*_hash` 键仍然存在，值却是**明文**。
 
 > ⚠️ `api_provider` 列在框架侧实际存的是 **`base_url`**（见
 > `src/kernel/llm/observation.py:181`），而非厂商名。开启
@@ -957,8 +971,10 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 | `telemetry_exporter.router` | 鉴权状态与路由挂载 |
 | `telemetry_exporter`（插件级） | 加载/卸载、就绪横幅 |
 
-> **日志与 `last_error` 均已脱敏**：不含解释器绝对路径、不含外发 URL 的
-> userinfo 与 query、不含第三方异常原文。
+> **对外字段已限制**：`last_error`、快照 `reason` 与外发日志不含解释器绝对路径、
+> 不含外发 URL 的 userinfo 与 query。
+> 但**本地采集日志仍可能保留异常原文**（含本机路径），
+> 长期留存或转交前须按机密日志处理。
 
 ## 6. 调用示例
 
@@ -993,24 +1009,26 @@ resp = get("/snapshot")
 if not resp.get("configured", True):
     raise RuntimeError(f"插件配置未就绪: {resp.get('reason')}")
 
-snap = resp["snapshot"]
+snap = resp.get("snapshot")
 if snap is None:
     print("尚未完成首次采集")
 else:
-    summary = snap["llm"]["summary"]
-    if summary["available"]:
+    # v2 源重置后只有 runtime/llm 两个键，逐段用 get 取
+    summary = (snap.get("llm") or {}).get("summary") or {}
+    if summary.get("available"):
         d = summary["data"]
         print(f"token={d['total_tokens']} 缓存命中={d['cache_hit_rate']:.1%}")
     else:
-        print(f"LLM 统计不可用: {summary['reason']}")
+        print(f"LLM 统计不可用: {summary.get('reason')}")
 
-# 逐段处理，不要假设 data 一定存在
-for seg in ("by_model", "by_request_name", "by_stream"):
-    node = snap["llm"][seg]
-    if not node.get("available"):
-        print(f"{seg} 降级: {node.get('reason')}")
+    # 逐段处理，不要假设段或 data 一定存在
+    for seg in ("by_model", "by_request_name", "by_stream"):
+        node = (snap.get("llm") or {}).get(seg) or {}
+        if not node.get("available"):
+            print(f"{seg} 降级: {node.get('reason')}")
 
-print(f"活跃聊天流: {snap['streams']['running']['count']}")
+    running = (snap.get("streams") or {}).get("running") or {}
+    print(f"活跃聊天流: {running['count'] if running.get('available') else '不可用'}")
 ```
 
 ### 6.3 前端轮询建议
@@ -1045,7 +1063,8 @@ Omphalos 旧 `/ingest` 对业务拒绝/格式异常也返回 202，但这不是�
 `schema_version` 当前为 `"1.1.0"`。新增字段不改变既有字段语义；
 破坏性变更（删除字段、改变语义）须提升主版本号。
 
-当前顶层 12 个键见 §3；`llm` 的聚合段遵循 §3.1 信封，`recent` 是例外；
+正常情况下顶层 12 个键见 §3（v2 源重置后的精简快照例外）；
+`llm` 的聚合段遵循 §3.1 信封，`recent` 是例外；
 `runtime.*` 的三段遵循 §3.4 的独立信封；
 `logs` 为进程内已观测累计值（§3.8）；`llm_delta` 为有 partial 标记的区间值（§3.10）。
 这三种计数不能互相替代，尤其不能将窗口值或 partial 回扫并入增量净消耗。

@@ -272,6 +272,10 @@ expose_model_identity = false
 | `false`（默认） | `model_name` / `model_identifier` / `api_provider` 被移除，替换为 `*_hash` |
 | `true` | 明文输出 `model_name` / `model_identifier` / `api_provider` |
 
+> ⚠️ **本项不独立保证隐藏**：`*_hash` 只有在 `hash_identifiers = true`（默认）时才是哈希。
+> 若同时关闭 `hash_identifiers`，键名仍是 `*_hash`，值却是**明文**。
+> 要真正遮蔽 `base_url`，两个开关都必须保持默认。
+
 > ⚠️ 框架侧 `api_provider` 列实际存的是 **`base_url`**
 > （`src/kernel/llm/observation.py:181`），不是厂商名。
 > 开启后会暴露它，可能是**内网反代地址**
@@ -524,8 +528,8 @@ X-Api-Key = "your-key"
 
 > ⚠️ **与退避会互相掩盖**：失败重试的门限是
 > `max(interval_seconds, 退避时长)`。默认 `300.0 ≥ 10`（首次退避），
-> 所以**指数退避阶梯在默认配置下不可观测**，熔断触发时间约
-> `5 × 300s ≈ 25 分钟`而非文档所称的 ~5 分钟。
+> 所以**指数退避阶梯在默认配置下不可观测**。从首次失败到第 5 次失败是
+> 4 个间隔，约 **20 分钟**即触发熔断（另加请求耗时与采集调度粒度）。
 >
 > **想要快速熔断请把本项调小**（如 `10.0`）。
 
@@ -561,7 +565,8 @@ X-Api-Key = "your-key"
 | 默认 | `3600.0` |
 | 范围 | `1.0` – `86400.0` |
 
-指数退避的上限。默认配置下的实际退避序列（第 1–5 次失败后）：
+指数退避的上限。默认配置在第 5 次失败时即熔断，因此下表完整序列
+只有在**调高 `max_consecutive_failures`** 之后才能继续观察到：
 
 ```
 10s → 20s → 40s → 80s → 160s → 320s → 640s → 1280s → 2560s → 3600s(封顶) → 3600s → …
@@ -705,7 +710,8 @@ auth_headers = {}
 - [ ] `collector.interval_seconds` 不低于 5.0
 - [ ] `history_size × recent_limit` 的内存可接受
 - [ ] 理解 `hash_salt` 非空 = 跨重启可关联
-- [ ] 保持 `expose_model_identity = false`（除非确认不需要隐藏 base_url）
+- [ ] 保持 `expose_model_identity = false` 与 `hash_identifiers = true`
+      （前者移除明文字段，后者才让 `*_hash` 真正成为哈希）
 - [ ] 启动日志出现「遥测插件就绪」且参数与预期一致
 
 ## 8. `[delivery]` 显式可靠模式

@@ -781,7 +781,8 @@ Docker、systemd、nginx 和 TLS 配置需在目标环境另行部署与验收�
 ## 12. 可靠模式：telemetry-batch/2
 
 本节是显式 `delivery.mode="reliable_v2"` 的接入说明，与前述 legacy 路径分开。
-基于已批准的 [双方实施合同](../../../artifacts/telemetry-v2-contract.md) 和当前客户端源码，
+基于已批准的双方实施合同（`artifacts/telemetry-v2-contract.md`，位于宿主框架工作区，
+**不随本插件仓库单独分发**）和当前客户端源码，
 已完成本机隔离的双端联合检查，**不代表生产部署或生产环境验收已完成**；不修改核心 `src/`。
 
 ### 12.1 启用与迁移

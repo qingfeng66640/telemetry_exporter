@@ -293,7 +293,8 @@ v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐
 11. **legacy 外发节流与退避会互相掩盖**：失败重试的门限是
     `max(exporter.interval_seconds, 退避时长)`。默认配置下
     `interval_seconds=300` 大于首次退避（10s），所以**指数退避阶梯实际不可观测**，
-    熔断触发时间约 5×300s ≈ 25 分钟而非 ~5 分钟。想要快速熔断请把
+    从首次失败到第 5 次失败约 4×300s ≈ 20 分钟即熔断（另加请求耗时与调度粒度）。
+    想要快速熔断请把
     `exporter.interval_seconds` 调小（如 10）。
 12. **这是假名化而非匿名化**：同一进程内 `stream_id` 哈希稳定，
     接收方可长期关联同一会话的时间线。若配置了固定 `hash_salt`，
@@ -311,5 +312,5 @@ v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐
 |---|---|---|
 | 数据来源 | 订阅事件自建计数 | 读取框架真实统计 |
 | LLM token/缓存/成本 | 无 | 有 |
-| 活跃流 | 事件累计推断 | `chat_api` 实时注册表 |
+| 活跃流 | 事件累计推断 | `stream_loop_manager` 实时计数（已登记） |
 | 用途 | 多 agent 可视化页面 | 运行状况观测与外发 |

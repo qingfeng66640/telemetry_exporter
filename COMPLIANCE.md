@@ -104,7 +104,9 @@ legacy 的 `exporter.py`，以及可靠模式的 `v2_transport.py` / `v2_heartbe
   v2 还需显式选择模式、开启外发并配置 server URL，不能自动回退 v1。
 - client 鉴权从配置读取，不硬编码密钥；v2 的 owner 秘密由 Spool 初建生成并私有持久化。
 - v2 仅整批 stored ACK 后回收，源失败明确 partial/unavailable，重试或容量不足不能删未 ACK 内容。
-  准确来源归属仍未完成：null/unknown，不从请求名推断，也不修改 `src/` 补来源。
+- “发起服务/调用功能”以逐请求 `request_name` 表达，已随明细采集、上报并持久化，**该需求已满足**。
+  `origin_plugin` / `origin_service` / `origin_component` 是另一组精确组件归属；
+  当前源无可信字段，保持 null/unknown；不从请求名推断，也不修改 `src/` 补字段。
 
 ## 降级保证
 
