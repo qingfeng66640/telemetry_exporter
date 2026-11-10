@@ -92,10 +92,11 @@ class TelemetryExporterConfig(BaseConfig):
             description="标识符哈希盐值，留空使用进程内随机盐",
         )
 
-        #: 是否输出模型标识与供应商名。默认关闭，避免泄露模型选型。
+        #: 兼容旧配置名；仅控制旧 api_provider/base_urls（实际为 base URL）是否明文。
+        #: model_name 与 model_identifier 始终按原值输出。
         expose_model_identity: bool = Field(
             default=False,
-            description="是否输出模型标识与 api_provider",
+            description="兼容旧配置项；是否明文输出旧 api_provider/base_urls（实际为 base URL）",
         )
 
     @config_section("http_server")

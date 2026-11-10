@@ -92,7 +92,15 @@ async def test_identical_and_old_request_timestamps_are_not_lost(source: tuple[A
     assert data['by_request_name'][0]['request_count'] == 2
     assert data['by_request_name'][0]['average_latency'] == 2
     assert data['by_request_name'][0]['average_tokens_per_request'] == 150
-    assert 'secret-model' not in str(data) and 'secret-provider' not in str(data)
+    by_model = data['by_model'][0]
+    assert by_model['model_name'] == 'secret-model'
+    assert by_model['model_identifier'] == 'secret-model'
+    assert 'model_name_hash' not in by_model and 'model_identifier_hash' not in by_model
+    assert 'api_provider_hash' in by_model
+    by_name = data['by_request_name'][0]
+    assert by_name['model_identifiers'] == ['secret-model']
+    assert by_name['model_names'] == ['secret-model']
+    assert 'secret-provider' not in str(data)
     clock.now += 1
     assert (await delta.collect())['data']['summary']['total_tokens'] == 0
 

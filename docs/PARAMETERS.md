@@ -226,15 +226,14 @@ expose_model_identity = false
 | 类型 | `bool` |
 | 默认 | `true` |
 
-**语义**：`stream_id` 等标识符是否以 `h_<16位sha256>` 输出。
+**语义**：`stream_id`、动态 `request_name` 变体，以及旧 `api_provider` / `base_urls`（实际为 URL）是否以 `h_<16位sha256>` 输出。`model_name` / `model_identifier` 始终明文。
 
 | 取值 | 影响 |
 |---|---|
-| `true`（默认） | 标识符哈希化；保留"同一条流跨快照可比对"的诊断价值，不可反推原文 |
-| `false` | **明文输出**所有标识符 |
+| `true`（默认） | 对上述非模型标识符哈希；保留"同一条流跨快照可比对"的诊断价值，不可反推原文 |
+| `false` | **明文输出**上述非模型标识符 |
 
-> ⚠️ 设为 `false` 意味着聊天流 ID 将随每次采集与外发明文出境。
-> 仅在完全受信的本地环境使用。
+> ⚠️ 设为 `false` 意味着聊天流 ID 将随每次采集与外发明文出境，且若 `expose_model_identity=false`，旧 URL 哈希字段的值也会是明文。仅在完全受信的本地环境使用。
 
 ### `hash_salt` — 哈希盐值
 
@@ -258,28 +257,27 @@ expose_model_identity = false
 > 默认随机盐下字典攻击不可行（需枚举 128 bit 盐）。
 > 需要跨重启关联时再显式配置固定盐，并自行评估风险。
 
-### `expose_model_identity` — 暴露模型标识
+### `expose_model_identity` — 兼容旧配置：暴露旧 URL 字段
 
 | 项 | 值 |
 |---|---|
 | 类型 | `bool` |
 | 默认 | `false` |
 
-**语义**：是否输出模型标识与供应商字段。
+该配置名为兼容旧版保留，**不再控制模型身份**：`model_name` / `model_identifier`（以及增量中的 `model_names` / `model_identifiers`）始终按原值输出。
 
-| 取值 | `by_model` / `recent` 中的模型字段 |
+| 取值 | `by_model` / `recent` 中的旧 URL 字段 |
 |---|---|
-| `false`（默认） | `model_name` / `model_identifier` / `api_provider` 被移除，替换为 `*_hash` |
-| `true` | 明文输出 `model_name` / `model_identifier` / `api_provider` |
+| `false`（默认） | `api_provider` / `base_urls` 被移除，替换为 `*_hash` |
+| `true` | 明文输出 `api_provider` / `base_urls` |
 
-> ⚠️ **本项不独立保证隐藏**：`*_hash` 只有在 `hash_identifiers = true`（默认）时才是哈希。
-> 若同时关闭 `hash_identifiers`，键名仍是 `*_hash`，值却是**明文**。
-> 要真正遮蔽 `base_url`，两个开关都必须保持默认。
-
-> ⚠️ 框架侧 `api_provider` 列实际存的是 **`base_url`**
-> （`src/kernel/llm/observation.py:181`），不是厂商名。
-> 开启后会暴露它，可能是**内网反代地址**
-> （如 `http://192.168.1.50:8000/v1`）。默认关闭即为此。
+> ⚠️ `api_provider` 在框架侧实际存的是 **`base_url`**
+> （`src/kernel/llm/observation.py:181`），不是安全的供应商别名 `provider_id`。
+> 可靠 v2 无可信别名时 `provider_id` 保持 `null`，不会把 URL 冒充供应商 ID。
+> 开启本选项可能暴露内网反代地址（如 `http://192.168.1.50:8000/v1`）。
+>
+> 默认下 URL 哈希字段只有在 `hash_identifiers = true`（默认）时是真哈希；
+> 若关闭 `hash_identifiers`，字段名仍带 `_hash`，值却是明文。要遮蔽 URL，两个选项都保持默认。
 
 ## 4. `[http_server]` 本地只读端点
 
@@ -709,9 +707,9 @@ auth_headers = {}
 - [ ] `prefix` 与其他插件不冲突
 - [ ] `collector.interval_seconds` 不低于 5.0
 - [ ] `history_size × recent_limit` 的内存可接受
+- [ ] 理解 `model_name` / `model_identifier` 始终明文上报，会暴露模型选型
 - [ ] 理解 `hash_salt` 非空 = 跨重启可关联
-- [ ] 保持 `expose_model_identity = false` 与 `hash_identifiers = true`
-      （前者移除明文字段，后者才让 `*_hash` 真正成为哈希）
+- [ ] 保持 `expose_model_identity = false` 与 `hash_identifiers = true`，以隐藏旧字段中的 base URL
 - [ ] 启动日志出现「遥测插件就绪」且参数与预期一致
 
 ## 8. `[delivery]` 显式可靠模式

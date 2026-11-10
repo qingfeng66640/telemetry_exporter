@@ -809,8 +809,9 @@ Docker、systemd、nginx 和 TLS 配置需在目标环境另行部署与验收�
   当前检测到源 ID 倒退会停在 `source_state="reset_required"` 并标覆盖异常，
   **不自动换 epoch**；源重建/接管须人工核查，当前没有自动重建管理入口。
 - **模型标识保留真实值**：`model_id` 来自实际 `model_identifier`，`model_name` 保留，
-  `identity_mode="plain"`，不受旧 `expose_model_identity=false` 的哈希设置支配。
-  当前 `provider_id=null`：核心 `api_provider` 是 base URL，不能当作安全供应商别名。
+  `identity_mode="plain"`。客户端本地快照与 legacy 也始终按原值输出 `model_identifier` / `model_name`，
+  不受兼容配置 `expose_model_identity` 支配。当前 `provider_id=null`：核心 `api_provider` 是 base URL，
+  不能当作安全供应商别名；legacy 默认继续哈希该 URL。
 - 本次“发起服务/调用功能”指 **`request_name`（请求名称）**，与 WebUI 使用同一源字段；
   已随逐请求明细采集、上报、持久化并展示。动态请求名沿用脱敏规则，常量命名局限见 README。
 - `origin_plugin` / `origin_service` / `origin_component` 是独立的精确组件归属信息；

@@ -167,7 +167,7 @@ collect_llm_delta = true        # 显式区间增量；初次/重载回扫为 pa
 [privacy]
 hash_identifiers = true        # 哈希化 stream_id 等标识符
 hash_salt = ""                 # 留空使用进程内随机盐
-expose_model_identity = false  # 是否输出模型标识与 api_provider
+expose_model_identity = false  # 兼容旧配置；默认隐藏 api_provider/base_urls 中的 base URL
 
 [http_server]
 enabled = true
@@ -230,14 +230,16 @@ auth_token = "PASTE_CLIENT_KEY_HERE"
 
 ### 隐私默认值（本地快照与 legacy）
 
-以下旧隐私选项不意味着 v2 明细中的模型 ID 会哈希化。v2 保留真实模型标识，
-当前供应商与精确组件来源未知则 null/unknown；这不影响已有 `request_name` 用于展示调用功能。
+`model_name` / `model_identifier` 在本地快照、legacy 外发与 v2 明细中均按原值保留，
+不受旧隐私开关影响；这会暴露模型选型。v2 的 `provider_id` 缺少可信别名来源时为 null，
+精确组件来源未知则为 null/unknown；这不影响 `request_name` 用于展示调用功能。
 v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐条请求查询必须鉴权。
 
 - `hash_identifiers = true`：`stream_id` 以 `h_<16位sha256>` 输出，同一运行内稳定可比对，
   不可反推原始值。未配置 `hash_salt` 时使用进程内随机盐，**跨重启不可比对**。
-- `expose_model_identity = false`：`model_name` / `model_identifier` / `api_provider`
-  一并转为哈希字段，避免泄露模型选型。
+- `expose_model_identity = false`（兼容旧配置名）：仅隐藏旧字段 `api_provider` / `base_urls`
+  （实际是 base URL，不是安全供应商别名）；默认用 `hash_identifiers` 处理，关闭哈希时 `_hash` 字段值也会是明文。
+  模型名与模型 ID 始终明文。设为 `true` 会直接暴露该 URL，可能包含内网地址。
 - `llm.recent` 默认关闭；开启后按**显式白名单**裁剪字段，
   未列入白名单的列（含任何未来新增列）一律丢弃。
 - `instance` 段只输出 `python_version` / `platform` / 解释器**文件名**，

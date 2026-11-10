@@ -569,17 +569,19 @@ ok               = not (scheduler_stale or scheduler_dead)
 | `total_prompt_tokens` / `total_completion_tokens` / `total_tokens` | token |
 | `total_cache_hit_tokens` | 缓存命中 token |
 | `total_cost` / `avg_latency` | 成本与延迟 |
+| `model_name` / `model_identifier` | 原始模型名称 / 模型 ID，始终明文 |
+| `api_provider_hash`（默认）/ `api_provider`（显式开启） | 旧字段实际是 base URL，沿用 URL 脱敏设置；不等同于 `provider_id` |
 
-**模型标识字段的脱敏取决于两个开关**。`expose_model_identity = false`（默认）时，
-`model_name` / `model_identifier` / `api_provider` 被移除并替换为
-`model_name_hash` / `model_identifier_hash` / `api_provider_hash`；
-但**只有 `hash_identifiers = true`（默认）时这些 `*_hash` 才是哈希**。
-若关闭 `hash_identifiers`，`*_hash` 键仍然存在，值却是**明文**。
+`model_name` 与 `model_identifier` 始终按原字段和值输出，不受 `expose_model_identity`
+或 `hash_identifiers` 控制；因此本地快照与 legacy 外发会直接暴露模型选型。
 
-> ⚠️ `api_provider` 列在框架侧实际存的是 **`base_url`**（见
-> `src/kernel/llm/observation.py:181`），而非厂商名。开启
-> `expose_model_identity` 会暴露它，可能是内网反代地址（如
-> `http://192.168.1.50:8000/v1`）。默认关闭即为此。
+> ⚠️ 旧字段 `api_provider` 在框架侧实际存的是 **`base_url`**（见
+> `src/kernel/llm/observation.py:181`），不是安全的供应商别名 `provider_id`。
+> 默认 `expose_model_identity = false` 时，该 URL 从字段移除并替换为
+> `api_provider_hash`；只有 `hash_identifiers = true`（默认）时它才是真哈希。
+> 若关闭 `hash_identifiers`，`api_provider_hash` 键仍存在但值是明文。
+> 开启 `expose_model_identity` 会直接暴露 URL，可能是内网反代地址
+> （如 `http://192.168.1.50:8000/v1`）。可靠 v2 中没有可信供应商别名时 `provider_id` 为 null。
 
 #### 3.3.3 `llm.by_request_name.data[]`
 
@@ -634,7 +636,8 @@ ok               = not (scheduler_stale or scheduler_dead)
       "cost": 0.0012, "latency": 1.5, "success": true,
       "stream_id": "h_a1b2c3d4e5f6a7b8",
       "request_name": "chat",
-      "model_name_hash": "h_...", "api_provider_hash": "h_..."
+      "model_name": "Model-X", "model_identifier": "vendor:model-x",
+      "api_provider_hash": "h_..."
     }
   ]
 }
@@ -883,9 +886,9 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 | `by_request_name` | array | 按请求名聚合，单次采集最多 20 行；请求计数叫 **`request_count`**，平均延迟叫 **`average_latency`**，并含 token、缓存、成本、成功/失败与请求时间等字段 |
 | `by_model_truncated` / `by_request_name_truncated` | bool（可选） | 对应分组被截断或无法完整提供；wire 聚合可省略该维度，不能把空数组当零用量 |
 
-`by_model` 的模型身份字段沿用 §3.3.2 的脱敏策略，`by_request_name.request_name`
-沿用 §3.3.3；默认同时将其模型单值与 `model_identifiers` / `model_names` / `base_urls`
-集合替换为相应的 `*_hash` 字段，避免聚合身份绕过隐私设置。分组行有数量上限；空数组也可能是归因维度截断，
+`by_model` 与 `by_request_name` 中的 `model_name` / `model_identifier` 及其集合始终保留原值；
+旧 `api_provider` / `base_urls` 实际是 URL，沿用 §3.3.2 的 URL 保护规则。
+`by_request_name.request_name` 仍沿用 §3.3.3。分组行有数量上限；空数组也可能是归因维度截断，
 **不能把分组行之和当作全量 summary，或把空数组当成区间零请求**。
 
 **区间与求和规则**：

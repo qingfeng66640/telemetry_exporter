@@ -13,8 +13,7 @@ _SUM_FIELDS = (
     "total_cache_hit_tokens", "total_cache_miss_tokens", "total_cost",
 )
 _MODEL_KEYS = (
-    "model_name", "model_identifier", "api_provider",
-    "model_name_hash", "model_identifier_hash", "api_provider_hash",
+    "model_name", "model_identifier", "api_provider", "api_provider_hash",
 )
 # request_name 的附属身份集合也必须有界，否则仅限制行数仍会持续增长。
 MAX_IDENTITY_VALUES = 20
@@ -68,13 +67,9 @@ def _merge_identities(target: dict[str, Any], incoming: dict[str, Any]) -> bool:
         elif key not in target and key not in _SUM_FIELDS:
             target[key] = value
     # 单一 model_identifier 在合并为多模型后必须清空，不能继续指向首段模型。
-    for singular, plural in (
-        ("model_identifier", "model_identifiers"),
-        ("model_identifier_hash", "model_identifiers_hash"),
-    ):
-        if plural in target:
-            values = target[plural]
-            target[singular] = values[0] if len(values) == 1 else ""
+    if "model_identifiers" in target:
+        values = target["model_identifiers"]
+        target["model_identifier"] = values[0] if len(values) == 1 else ""
     return True
 
 

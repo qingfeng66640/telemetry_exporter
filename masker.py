@@ -1,9 +1,8 @@
-"""标识符脱敏。
+"""对聊天流、请求名变体和旧协议中的 base URL 做脱敏。
 
-默认把 ``stream_id``、模型标识、供应商名等可反推身份的字段转为稳定哈希，
-保留「同一条流跨快照可比对」的诊断价值，同时阻断直接反推。
-
-明文输出必须由配置显式开启，不存在「默认明文 + 关闭开关」的路径。
+``model_name`` 与 ``model_identifier`` 始终按原字段和值输出。旧统计字段
+``api_provider`` 实际保存的是 base URL，不是安全的供应商别名；默认仍哈希该值。
+可靠 v2 协议的 ``provider_id`` 因缺少可信别名来源保持 ``None``。
 
 ``request_name`` 走单独的折中策略：保留 ``功能:`` 前缀（代码常量），
 只哈希可能含外部文本的后缀，详见 :meth:`IdentifierMasker.mask_request_name`。
@@ -62,10 +61,11 @@ def _short_hash(value: str, salt: str) -> str:
 
 
 class IdentifierMasker:
-    """按配置脱敏快照中的标识符。
+    """按配置脱敏快照中的非模型标识符。
 
-    盐值优先级：配置显式值 > 进程内随机值。使用进程内随机值时，
-    哈希只在单次运行内稳定，跨重启不可比对——这是隐私与可观测性的自觉取舍。
+    ``expose_model`` 为兼容旧配置保留，仅控制 ``api_provider`` / ``base_urls``
+    这些旧字段中的 base URL 是否明文，不影响真实模型名称与 ID。
+    盐值优先级：配置显式值 > 进程内随机值。使用进程内随机值时，哈希只在单次运行内稳定。
     """
 
     def __init__(self, *, hash_enabled: bool = True, salt: str = "", expose_model: bool = False) -> None:
@@ -74,7 +74,7 @@ class IdentifierMasker:
         Args:
             hash_enabled: 是否哈希化标识符
             salt: 配置盐值，留空则生成进程内随机盐
-            expose_model: 是否输出模型标识与供应商名
+            expose_model: 兼容旧配置；是否明文输出实际为 base URL 的旧 api_provider 字段
         """
 
         self.hash_enabled = hash_enabled
@@ -112,8 +112,8 @@ class IdentifierMasker:
     def mask_model_identity(self, row: dict[str, Any]) -> dict[str, Any]:
         """处理一行按模型聚合的统计。
 
-        ``expose_model`` 为假时，丢弃 ``model_identifier``，并把 ``model_name`` 与
-        ``api_provider`` 一并哈希——供应商名本身也是选型信息。
+        ``model_name`` 与 ``model_identifier`` 始终保留原值。旧字段
+        ``api_provider`` 实际是 base URL；除非显式开启 ``expose_model``，否则仅对其哈希。
 
         Args:
             row: 原始统计行
@@ -123,12 +123,10 @@ class IdentifierMasker:
         """
 
         out = dict(row)
-        if self.expose_model:
-            return out
-        for field_name in ("model_identifier", "api_provider", "model_name"):
-            value = out.pop(field_name, None)
+        if not self.expose_model:
+            value = out.pop("api_provider", None)
             if value is not None:
-                out[f"{field_name}_hash"] = self.mask_id(value)
+                out["api_provider_hash"] = self.mask_id(value)
         return out
 
     def mask_recent_request(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -156,14 +154,14 @@ class IdentifierMasker:
             "success",
         )
         out: dict[str, Any] = {key: row[key] for key in safe_numeric if key in row}
+        for field_name in ("model_name", "model_identifier"):
+            if field_name in row:
+                out[field_name] = row[field_name]
         if self.expose_model:
-            for field_name in ("model_name", "model_identifier", "api_provider"):
-                if field_name in row:
-                    out[field_name] = row[field_name]
-        else:
-            for field_name in ("model_name", "model_identifier", "api_provider"):
-                if row.get(field_name):
-                    out[f"{field_name}_hash"] = self.mask_id(row[field_name])
+            if "api_provider" in row:
+                out["api_provider"] = row["api_provider"]
+        elif row.get("api_provider"):
+            out["api_provider_hash"] = self.mask_id(row["api_provider"])
         out["stream_id"] = self.mask_stream_id(row.get("stream_id"))
         if "request_name" in row:
             out["request_name"] = self.mask_request_name(row["request_name"])
@@ -259,14 +257,11 @@ class IdentifierMasker:
         out = self.mask_model_identity(row)
         if "request_name" in out:
             out["request_name"] = self.mask_request_name(out["request_name"])
-        if not self.expose_model:
-            for field_name in ("model_identifiers", "model_names", "base_urls"):
-                if field_name not in out:
-                    continue
-                values = out.pop(field_name)
-                if not isinstance(values, (list, tuple, set)) or not all(isinstance(v, str) for v in values):
-                    raise TypeError("model identity collection must contain strings")
-                out[f"{field_name}_hash"] = sorted(self.mask_id(value) for value in values)
+        if not self.expose_model and "base_urls" in out:
+            values = out.pop("base_urls")
+            if not isinstance(values, (list, tuple, set)) or not all(isinstance(v, str) for v in values):
+                raise TypeError("base URL collection must contain strings")
+            out["base_urls_hash"] = sorted(self.mask_id(value) for value in values)
         return out
 
     def mask_by_stream_row(self, row: dict[str, Any]) -> dict[str, Any]:
