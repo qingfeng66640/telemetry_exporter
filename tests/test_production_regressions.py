@@ -19,13 +19,13 @@ from telemetry_exporter.config import TelemetryExporterConfig
 from telemetry_exporter.delta_collector import DeltaCollector
 from telemetry_exporter.hub import TelemetryHub
 from telemetry_exporter.log_counter import LogCounterSubscriber
-from telemetry_exporter.masker import IdentifierMasker
+from telemetry_exporter.projector import TelemetryProjector
 
 
 def make_collector(**kwargs: Any) -> TelemetryCollector:
-    """共享生产默认脱敏设置，避免为测超时绕开真实采集器。"""
+    """共享生产默认字段投影器，避免为测超时绕开真实采集器。"""
     return TelemetryCollector(
-        masker=IdentifierMasker(hash_enabled=True, salt='regression', expose_model=False),
+        projector=TelemetryProjector(),
         source_timeout=.1, **kwargs,
     )
 

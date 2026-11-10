@@ -13,6 +13,7 @@ PROTOCOL = 'telemetry-batch/2'
 SEMANTIC = 'committed_records_since_observation'
 WINDOW_SECONDS = 300
 MAX_INTEGER = 2**53 - 1
+MAX_STRING_LENGTH = 256
 MAX_BATCH_BYTES = 64 * 1024 * 1024
 MAX_PART_BYTES = 256 * 1024
 MAX_PARTS = 256
@@ -78,7 +79,7 @@ def _uuid(value: Any, name: str) -> str:
     return value
 
 
-def _string(value: Any, name: str, *, nullable: bool = False, limit: int = 256) -> None:
+def _string(value: Any, name: str, *, nullable: bool = False, limit: int = MAX_STRING_LENGTH) -> None:
     """限制标签长度与控制字符，null表示真实未知。"""
     if value is None and nullable:
         return
@@ -177,7 +178,7 @@ def validate_record(record: dict[str, Any], source_epoch: str) -> None:
         if record[name] is not None:
             _integer(record[name], name)
     _string(record['model_id'], 'model_id', nullable=True, limit=1024)
-    _string(record['model_name'], 'model_name', nullable=True, limit=256)
+    _string(record['model_name'], 'model_name', nullable=True, limit=MAX_STRING_LENGTH)
     for name in ('provider_id', 'origin_plugin', 'origin_service', 'origin_component', 'error_type', 'currency'):
         _string(record[name], name, nullable=True)
     provider = record['provider_id']

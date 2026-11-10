@@ -10,8 +10,7 @@ import math
 import re
 from typing import Any
 
-from .masker import IdentifierMasker
-from .v2_codec import MAX_INTEGER, ProtocolError, decimal_text, validate_record
+from .v2_codec import MAX_INTEGER, MAX_STRING_LENGTH, ProtocolError, decimal_text, validate_record
 
 PAGE_SIZE = 1000
 _COLUMNS = (
@@ -70,21 +69,39 @@ def _milliseconds(value: Any) -> int | None:
     return milliseconds
 
 
+def _wire_request_name(value: Any) -> str | None:
+    """Escape protocol-forbidden controls and clip request labels to wire length."""
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str):
+        raise ProtocolError('invalid source request name')
+
+    chunks: list[str] = []
+    length = 0
+    for character in value:
+        codepoint = ord(character)
+        chunk = f'\\u{codepoint:04x}' if codepoint < 32 or codepoint == 127 else character
+        if length + len(chunk) > MAX_STRING_LENGTH:
+            break
+        chunks.append(chunk)
+        length += len(chunk)
+    return ''.join(chunks) or None
+
+
 def record_from_source(
     row: dict[str, Any], source_epoch: str, observed_at_ms: int,
-    masker: IdentifierMasker | None = None,
 ) -> dict[str, Any]:
-    """只构造白名单统计，真实模型ID保留，私有URL与正文从不进入结果。"""
+    """只构造白名单统计，保留模型身份与请求名原值，不包含base URL或正文。"""
     source_id = _count(row['id'])
     if source_id is None or source_id < 1:
         raise ProtocolError('invalid source row id')
-    name_masker = masker or IdentifierMasker(hash_enabled=True, salt=source_epoch, expose_model=True)
     error = row.get('error_type')
     if error is not None and (not isinstance(error, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]{0,127}', error)):
         error = 'UnknownError'
     success, streaming = row.get('success'), row.get('stream')
     if success not in (0, 1, False, True) or streaming not in (0, 1, False, True):
         raise ProtocolError('invalid source result flag')
+    request_name = _wire_request_name(row.get('request_name'))
     record = {
         'record_id': f'{source_epoch}:{source_id}', 'source_record_id': source_id,
         'request_recorded_at_ms': _milliseconds(row['timestamp']),
@@ -102,7 +119,7 @@ def record_from_source(
         'cache_metric_basis': 'read_plus_miss', 'cache_usage_status': 'legacy_ambiguous',
         'origin_plugin': None, 'origin_service': None, 'origin_component': None,
         'attribution_status': 'unknown',
-        'request_name': name_masker.mask_request_name(row.get('request_name')) or None,
+        'request_name': request_name or None,
         'success': bool(success), 'error_type': error,
         'latency_ms': _milliseconds(row.get('latency')),
         'retry_count': _count(row.get('retry_count', 0)), 'is_streaming': bool(streaming),
@@ -115,10 +132,6 @@ def record_from_source(
 
 class V2SourceReader:
     """每次读取固定上界下的一页，不拥有任何会丢失的内存提交水位。"""
-
-    def __init__(self, *, masker: IdentifierMasker | None = None) -> None:
-        """调用方可传入稳定私有盐的脱敏器，仅用于请求标签等敏感变体。"""
-        self._masker = masker
 
     async def current_cursor(self) -> int | None:
         """首次建立已存在记录基线；禁用返回None，绝不伪装空库0。"""
@@ -158,7 +171,7 @@ class V2SourceReader:
         gap = False
         records = []
         for row in rows:
-            record = record_from_source(row, source_epoch, observed_at_ms, self._masker)
+            record = record_from_source(row, source_epoch, observed_at_ms)
             source_id = record['source_record_id']
             if not next_cursor < source_id <= upper:
                 raise ProtocolError('source row order invalid')

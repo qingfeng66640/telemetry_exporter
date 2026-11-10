@@ -76,10 +76,13 @@ def test_cost_canonicalization() -> None:
     assert decimal_text(None) is None
 
 
-def test_source_privacy_and_unknown_origin() -> None:
-    """按用户要求保留真实模型ID，但不推断来源或泄漏正文、供应商地址。"""
-    record = record_from_source(source_record(), EPOCH, ANCHOR * 1000)
+def test_source_preserves_model_identity_and_request_name_without_guessing_origin() -> None:
+    """v2 preserves the request source verbatim without inferring component origin."""
+    row = source_record()
+    row['request_name'] = 'plugin:feature:alice'
+    record = record_from_source(row, EPOCH, ANCHOR * 1000)
     assert record['model_id'] == 'provider:model-1' and record['model_name'] == '模型α'
+    assert record['request_name'] == 'plugin:feature:alice'
     assert record['identity_mode'] == 'plain'
     assert record['provider_id'] is None
     assert record['origin_plugin'] is record['origin_service'] is record['origin_component'] is None
@@ -89,6 +92,28 @@ def test_source_privacy_and_unknown_origin() -> None:
     assert record['latency_ms'] == 125 and record['cost'] == '0.01'
     text = canonical_bytes(record).decode()
     assert all(value not in text for value in ('private.invalid', 'secret-prompt', 'must-not-infer'))
+
+
+@pytest.mark.parametrize('request_name', ['r' * 256, 'r' * 257, 'r' * 300, '请求来源' * 80])
+def test_request_name_is_bounded_by_wire_limit(request_name: str) -> None:
+    """Request sources preserve valid-length text and clip longer values by character."""
+    row = source_record(request_name=request_name)
+
+    record = record_from_source(row, EPOCH, ANCHOR * 1000)
+
+    assert record['request_name'] == request_name[:256]
+    assert len(record['request_name']) == 256
+    validate_record(record, EPOCH)
+
+
+def test_request_name_control_characters_are_escaped_for_wire() -> None:
+    """Control characters remain attributable without violating the v2 label contract."""
+    row = source_record(request_name='plugin:feature\nnext')
+
+    record = record_from_source(row, EPOCH, ANCHOR * 1000)
+
+    assert record['request_name'] == r'plugin:feature\u000anext'
+    validate_record(record, EPOCH)
 
 
 def test_aggregate_matches_complete_records_and_unknown_stays_unknown() -> None:

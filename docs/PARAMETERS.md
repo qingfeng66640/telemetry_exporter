@@ -23,7 +23,7 @@ config/plugins/telemetry_exporter/config.toml
 
 | 配置段 | 生效时机 |
 |---|---|
-| `[collector]` / `[privacy]` / `[exporter]` / `[delivery]` | **下次插件加载**（`/reload telemetry_exporter` 或重启） |
+| `[collector]` / `[exporter]` / `[delivery]` | **下次插件加载**（`/reload telemetry_exporter` 或重启） |
 | `[http_server].enabled` / `prefix` / `cors_origins` | **下次插件加载**——这些值在 Router 构造期被烘焙进 FastAPI 挂载路径 |
 | `[http_server].require_auth` | **下次插件加载**——FastAPI 的 `dependencies` 是注册期静态的，无法按请求切换 |
 
@@ -210,74 +210,18 @@ collect_log_counts = true
 > 无论来自哪个插件或框架模块，都会被计入。它统计的是**整个 Bot 进程**
 > 的日志状况，不限于本插件。
 
-## 3. `[privacy]` 隐私与脱敏
+## 3. 身份字段传递
 
-```toml
-[privacy]
-hash_identifiers = true
-hash_salt = ""
-expose_model_identity = false
-```
+本插件不对身份字段做哈希或二次脱敏：
 
-### `hash_identifiers` — 标识符哈希化
+- `stream_id`：框架源值已是哈希，插件原样透传。
+- `request_name`：请求来源标签不哈希、不分段替换；v2 将 ASCII 控制字符转义为 `\uXXXX`，并按字符限制为 256 字符；legacy 原样保留。
+- `model_name` / `model_identifier`：按源值传递。
+- legacy 的 `api_provider` / `base_urls`：按原值传递，字段实际是 base URL。
+  服务端当前不在界面展示 base URL；v2 协议不携带 URL，`provider_id` 无可信别名时为 `null`。
+- `llm.recent` 仍使用字段白名单，prompt、response 与未列出的列不会进入快照。
 
-| 项 | 值 |
-|---|---|
-| 类型 | `bool` |
-| 默认 | `true` |
-
-**语义**：`stream_id`、动态 `request_name` 变体，以及旧 `api_provider` / `base_urls`（实际为 URL）是否以 `h_<16位sha256>` 输出。`model_name` / `model_identifier` 始终明文。
-
-| 取值 | 影响 |
-|---|---|
-| `true`（默认） | 对上述非模型标识符哈希；保留"同一条流跨快照可比对"的诊断价值，不可反推原文 |
-| `false` | **明文输出**上述非模型标识符 |
-
-> ⚠️ 设为 `false` 意味着聊天流 ID 将随每次采集与外发明文出境，且若 `expose_model_identity=false`，旧 URL 哈希字段的值也会是明文。仅在完全受信的本地环境使用。
-
-### `hash_salt` — 哈希盐值
-
-| 项 | 值 |
-|---|---|
-| 类型 | `str` |
-| 默认 | `""`（进程内随机） |
-
-**语义**：
-
-| 取值 | 效果 |
-|---|---|
-| `""`（默认） | 使用 `secrets.token_hex(16)`，**仅本次运行有效**，跨重启哈希不可比对 |
-| 自定义字符串 | 跨重启 / 跨实例哈希**一致**，可长期关联同一会话 |
-
-> ⚠️ **权衡**：固定盐使接收方能无限期追踪同一会话的行为；
-> 更进一步，由于框架的 `stream_id` 本身是公开公式
-> `sha256(f"{platform}_{user_id}_private")`（`src/core/models/stream.py`），
-> 持有"盐 + 快照"的一方可对候选 ID 批量比对，**确认"用户 X 在时刻 T 有活动"**。
->
-> 默认随机盐下字典攻击不可行（需枚举 128 bit 盐）。
-> 需要跨重启关联时再显式配置固定盐，并自行评估风险。
-
-### `expose_model_identity` — 兼容旧配置：暴露旧 URL 字段
-
-| 项 | 值 |
-|---|---|
-| 类型 | `bool` |
-| 默认 | `false` |
-
-该配置名为兼容旧版保留，**不再控制模型身份**：`model_name` / `model_identifier`（以及增量中的 `model_names` / `model_identifiers`）始终按原值输出。
-
-| 取值 | `by_model` / `recent` 中的旧 URL 字段 |
-|---|---|
-| `false`（默认） | `api_provider` / `base_urls` 被移除，替换为 `*_hash` |
-| `true` | 明文输出 `api_provider` / `base_urls` |
-
-> ⚠️ `api_provider` 在框架侧实际存的是 **`base_url`**
-> （`src/kernel/llm/observation.py:181`），不是安全的供应商别名 `provider_id`。
-> 可靠 v2 无可信别名时 `provider_id` 保持 `null`，不会把 URL 冒充供应商 ID。
-> 开启本选项可能暴露内网反代地址（如 `http://192.168.1.50:8000/v1`）。
->
-> 默认下 URL 哈希字段只有在 `hash_identifiers = true`（默认）时是真哈希；
-> 若关闭 `hash_identifiers`，字段名仍带 `_hash`，值却是明文。要遮蔽 URL，两个选项都保持默认。
+此处无配置项；身份字段行为不受配置开关控制。
 
 ## 4. `[http_server]` 本地只读端点
 
@@ -602,8 +546,7 @@ X-Api-Key = "your-key"
 > 时序会在每次重启处断链。需要长期追踪请显式配置稳定值
 > （实例编号、主机别名等）。
 >
-> ⚠️ **勿填真实主机名或含用户名的路径**：该值明文出现在每条外发报文里，
-> 不经过标识符哈希化。
+> ⚠️ **勿填真实主机名或含用户名的路径**：该值会以原值出现在每条外发报文里。
 
 ### `agent_name` — 展示用来源名
 
@@ -628,11 +571,6 @@ history_size = 60
 recent_limit = 0
 collect_llm_delta = true
 collect_log_counts = true
-
-[privacy]
-hash_identifiers = true
-hash_salt = ""
-expose_model_identity = false
 
 [http_server]
 enabled = true
@@ -664,11 +602,6 @@ history_size = 60
 recent_limit = 0
 collect_llm_delta = true
 collect_log_counts = true
-
-[privacy]
-hash_identifiers = true
-hash_salt = ""                 # 跨重启关联哈希需另行评估固定盐风险
-expose_model_identity = false
 
 [http_server]
 enabled = false
@@ -707,9 +640,8 @@ auth_headers = {}
 - [ ] `prefix` 与其他插件不冲突
 - [ ] `collector.interval_seconds` 不低于 5.0
 - [ ] `history_size × recent_limit` 的内存可接受
-- [ ] 理解 `model_name` / `model_identifier` 始终明文上报，会暴露模型选型
-- [ ] 理解 `hash_salt` 非空 = 跨重启可关联
-- [ ] 保持 `expose_model_identity = false` 与 `hash_identifiers = true`，以隐藏旧字段中的 base URL
+- [ ] 理解模型身份、`request_name` 与 legacy base URL 均原样上报
+- [ ] `stream_id` 已由框架源头哈希，客户端仅透传
 - [ ] 启动日志出现「遥测插件就绪」且参数与预期一致
 
 ## 8. `[delivery]` 显式可靠模式
@@ -752,8 +684,8 @@ auth_headers = {}
   `/telemetry collect`、HTTP `/collect`、`Service.collect()` 在 v2 运行时会等待一次可靠明细采集并返回本地快照；并发调用合并，不强制封窗或发送旧协议。
 - `collector.source_timeout_seconds` 也限制 v2 基线、单页读取和安全快照采集等待；超时不推进源水位。
   `collect_llm_delta` 与 `recent_limit` 在 v2 中不启用旧 delta/近期明细；完整逐请求记录走 v2 源读取器。
-- privacy 设置仍用于本地快照；v2 明细固定 `identity_mode="plain"`，真实模型 ID 不因旧隐私开关变为哈希。
-  精确组件来源无可信字段时保留 null/unknown；本次“发起服务/调用功能”由已采集的 `request_name` 展示。
+- 所有模式均原样传递模型身份与请求名；v2 明细固定 `identity_mode="plain"`。
+  精确组件来源无可信字段时保留 null/unknown；“发起服务/调用功能”由 `request_name` 展示。
   v2 请求名仍按安全规则处理，不从它推断 origin 字段；供应商私有 URL、prompt、response、日志正文、API key 不进入 payload。
   当前 v2 `snapshot_metrics.llm` 仅保留安全 summary，不携带旧分组列表或 recent。
 

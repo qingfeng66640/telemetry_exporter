@@ -76,29 +76,6 @@ class TelemetryExporterConfig(BaseConfig):
             description="是否统计客户端 error/warning 日志条数（累计值，只增不减）",
         )
 
-    @config_section("privacy")
-    class PrivacySection(SectionBase):
-        """标识符脱敏配置。"""
-
-        #: 是否以哈希形式输出 stream_id 等标识符（默认开启）。
-        hash_identifiers: bool = Field(
-            default=True,
-            description="是否哈希化 stream_id 等标识符",
-        )
-
-        #: 哈希盐值。留空表示使用进程内随机盐值（重启后哈希不可跨进程比对）。
-        hash_salt: str = Field(
-            default="",
-            description="标识符哈希盐值，留空使用进程内随机盐",
-        )
-
-        #: 兼容旧配置名；仅控制旧 api_provider/base_urls（实际为 base URL）是否明文。
-        #: model_name 与 model_identifier 始终按原值输出。
-        expose_model_identity: bool = Field(
-            default=False,
-            description="兼容旧配置项；是否明文输出旧 api_provider/base_urls（实际为 base URL）",
-        )
-
     @config_section("http_server")
     class HttpServerSection(SectionBase):
         """本地只读 HTTP 端点配置。"""
@@ -243,7 +220,6 @@ class TelemetryExporterConfig(BaseConfig):
     collector: CollectorSection = Field(
         default_factory=CollectorSection, description="采集行为配置"
     )
-    privacy: PrivacySection = Field(default_factory=PrivacySection, description="标识符脱敏配置")
     http_server: HttpServerSection = Field(
         default_factory=HttpServerSection, description="本地只读 HTTP 端点配置"
     )

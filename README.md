@@ -35,7 +35,7 @@
 两种发送路径互斥，v2 不降级到 v1。可靠模式已完成本机隔离的双端联合检查，
 **不表示已经部署、发布或完成生产环境验收**。v2 的 `model_id` 保留真实值。
 本项目所说的“发起服务/调用功能”以 WebUI 同源的 **`request_name`（请求名称）**为准：
-该字段已随逐请求明细采集、上报、持久化并在受权管理面展示；动态部分仍遵循脱敏规则。
+该字段已随逐请求明细采集、上报、持久化并在授权管理面展示，始终按源值传递。
 `origin_plugin` / `origin_service` / `origin_component` 是另一组精确组件归属字段，
 当前为 `null`、`attribution_status="unknown"`；不从请求名猜测，也不将它们列为本次请求名称需求的缺口。
 
@@ -164,11 +164,6 @@ history_size = 60              # 保留的历史快照数
 recent_limit = 0               # 近期明细条数，0 表示不采集（默认）
 collect_llm_delta = true        # 显式区间增量；初次/重载回扫为 partial
 
-[privacy]
-hash_identifiers = true        # 哈希化 stream_id 等标识符
-hash_salt = ""                 # 留空使用进程内随机盐
-expose_model_identity = false  # 兼容旧配置；默认隐藏 api_provider/base_urls 中的 base URL
-
 [http_server]
 enabled = true
 prefix = "/telemetry"
@@ -228,39 +223,18 @@ auth_token = "PASTE_CLIENT_KEY_HERE"
 凭据暂停、fencing、HELD 和容量状态看 `delivery`，不要用旧 `exporter.active` 代替。
 详见 [参数表](docs/PARAMETERS.md#8-delivery-显式可靠模式) 与 [接收/恢复契约](docs/RECEIVER_GUIDE.md#12-可靠模式telemetry-batch2)。
 
-### 隐私默认值（本地快照与 legacy）
+### 身份字段传递（本地快照与 legacy）
 
-`model_name` / `model_identifier` 在本地快照、legacy 外发与 v2 明细中均按原值保留，
-不受旧隐私开关影响；这会暴露模型选型。v2 的 `provider_id` 缺少可信别名来源时为 null，
-精确组件来源未知则为 null/unknown；这不影响 `request_name` 用于展示调用功能。
-v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐条请求查询必须鉴权。
+`model_name` / `model_identifier`、`request_name` 与旧字段 `api_provider` / `base_urls`
+都按源值传递；客户端不对这些字段做哈希。`stream_id` 由框架源头生成时已是哈希值，
+插件只原样透传，不再二次哈希。`request_name` 用作请求来源标签；v2 将 ASCII 控制字符转义为 `\uXXXX`，并按协议上限截为 256 字符，legacy 保留完整值。
 
-- `hash_identifiers = true`：`stream_id` 以 `h_<16位sha256>` 输出，同一运行内稳定可比对，
-  不可反推原始值。未配置 `hash_salt` 时使用进程内随机盐，**跨重启不可比对**。
-- `expose_model_identity = false`（兼容旧配置名）：仅隐藏旧字段 `api_provider` / `base_urls`
-  （实际是 base URL，不是安全供应商别名）；默认用 `hash_identifiers` 处理，关闭哈希时 `_hash` 字段值也会是明文。
-  模型名与模型 ID 始终明文。设为 `true` 会直接暴露该 URL，可能包含内网地址。
-- `llm.recent` 默认关闭；开启后按**显式白名单**裁剪字段，
-  未列入白名单的列（含任何未来新增列）一律丢弃。
+- legacy 本地快照与外发包含原始 `api_provider` / `base_urls`（它们实际是 base URL）；
+  接收服务当前不在界面展示该字段。v2 协议不携带 URL，可信供应商别名缺失时 `provider_id` 为 null。
+- v2 payload 禁止 prompt/response/日志正文/API key，逐条请求查询必须鉴权。
+- `llm.recent` 默认关闭；开启后按**显式白名单**裁剪字段，未列入白名单的列一律丢弃。
 - `instance` 段只输出 `python_version` / `platform` / 解释器**文件名**，
   不含解释器绝对路径与 `pid`（绝对路径在典型部署下含本机用户名）。
-- **`request_name` 只信任显式常量白名单**：保留可证明为常量的片段，
-  其余一律整体哈希。理由见下：
-  - 框架**会把常量后缀追加在外部文本之后**——`src/core/utils/context_compression.py:194`
-    用 `f"{request.request_name}:context_compression"`，且 `chatter.py:397-398`
-    无条件挂载该 handler。于是 `sub_agent:{name}` 会变成
-    `sub_agent:{name}:context_compression`。
-  - 因此**不能**按「只哈希最后一段」处理（那会泄漏 `{name}`）。
-  - 现策略：先剥离末尾已知常量后缀 `context_compression`；
-    若主体匹配「常量前缀 + 外部变体」形态（当前仅 `sub_agent`），
-    保留前缀、哈希变体；其余整串哈希。未能安全识别的形态一律选择哈希。
-  - 例：`sub_agent:alice:context_compression` → `sub_agent:h_<hash>:context_compression`；
-    `booku_memory_embedding` → 原样保留；`a:b:c:d` → 整串哈希。
-  - 关闭 `hash_identifiers` 后全部输出明文。
-- **已知局限**：形如 `admin` / `root` 的纯小写单词会被当作常量功能名原样保留
-  （它们满足常量命名形态）。若 `request_name` 完全来自外部配置字符串
-  （如 `neo_default_chatter` 的 `str(cfg.request_name)`），
-  该值可能原样出现——**不要把用户输入直接配置成 request_name**。
 
 ## 限制
 
@@ -298,10 +272,9 @@ v2 payload 禁止 prompt/response/日志正文/API key/供应商私有 URL，逐
     从首次失败到第 5 次失败约 4×300s ≈ 20 分钟即熔断（另加请求耗时与调度粒度）。
     想要快速熔断请把
     `exporter.interval_seconds` 调小（如 10）。
-12. **这是假名化而非匿名化**：同一进程内 `stream_id` 哈希稳定，
-    接收方可长期关联同一会话的时间线。若配置了固定 `hash_salt`，
-    跨重启/跨实例也可关联——此时持有盐的一方可对候选 ID 做字典比对。
-    默认随机盐下不可关联。
+12. 客户端不对身份字段做二次哈希：`stream_id` 沿用框架产生的哈希值；
+    `request_name`、模型身份及 legacy 的 base URL 按原值传递。接收方可能据此关联请求，
+    legacy 接收端也会收到原始 base URL；v2 协议不携带该 URL。
 13. `collector.interval_seconds` 下限为 0。配得极小（如 0.001）时，
     实际频率由单次采集耗时决定（不会失控），但会持续产生聚合 SQL 压力；
     建议不低于 5 秒。

@@ -35,7 +35,7 @@ from . import compat
 from .compliance import CompatRegistry, manifest_report
 from .delta_collector import DeltaCollector
 from .log_counter import LogCounterSubscriber
-from .masker import IdentifierMasker
+from .projector import TelemetryProjector
 
 logger = get_logger("telemetry_exporter.collector")
 
@@ -106,27 +106,26 @@ async def _guard(name: str, coro: Any, timeout: float) -> dict[str, Any]:
     return {"available": True, "data": value}
 
 
-def _apply_mask(envelope: dict[str, Any], mask_row: Any) -> dict[str, Any]:
-    """对一个 ``{available, data|reason}`` 信封内的每行套用脱敏。
+def _project_rows(envelope: dict[str, Any], project_row: Any) -> dict[str, Any]:
+    """Project an available data envelope while isolating malformed row shapes.
 
-    脱敏发生在 ``_guard`` 之外，若某行形状异常（例如框架未来演进新增了
-    非 dict 行）会让整次采集抛错——违背本模块「绝不允许因单源失败而让
-    整次采集抛错」的不变量。此处把脱敏失败降级为该段不可用。
+    Projection occurs outside ``_guard``. A malformed row must only degrade this
+    segment, not fail the complete snapshot.
 
     Args:
-        envelope: ``_guard`` 产出的信封
-        mask_row: 逐行脱敏函数
+        envelope: Envelope returned by ``_guard``.
+        project_row: Per-row projection function.
 
     Returns:
-        脱敏后的信封；失败时为不可用标记
+        Projected envelope, or an unavailable marker when projection fails.
     """
 
     if not envelope.get("available"):
         return envelope
     try:
-        return {**envelope, "data": [mask_row(row) for row in envelope["data"]]}
+        return {**envelope, "data": [project_row(row) for row in envelope["data"]]}
     except Exception as exc:
-        logger.warning(f"遥测脱敏失败，本段降级: {type(exc).__name__}: {exc}")
+        logger.warning(f"遥测字段投影失败，本段降级: {type(exc).__name__}: {exc}")
         return _unavailable(exc)
 
 
@@ -140,7 +139,7 @@ class TelemetryCollector:
     def __init__(
         self,
         *,
-        masker: IdentifierMasker,
+        projector: TelemetryProjector,
         source_timeout: float = 5.0,
         recent_limit: int = 0,
         log_subscriber: LogCounterSubscriber | None = None,
@@ -149,14 +148,14 @@ class TelemetryCollector:
         """初始化采集器。
 
         Args:
-            masker: 标识符脱敏器
+            projector: Telemetry field projector
             source_timeout: 单个数据源超时秒数
             recent_limit: 近期 LLM 明细最大条数，0 表示不采集
             log_subscriber: 日志级别计数订阅器；留空表示不采集日志计数
             delta_collector: 区间增量采集器；留空表示不采集增量段
         """
 
-        self._masker = masker
+        self._projector = projector
         self._timeout = source_timeout
         self._recent_limit = recent_limit
         self._log_subscriber = log_subscriber
@@ -185,12 +184,10 @@ class TelemetryCollector:
             "summary": summary,
             # 保持统一的 {available, data|reason} 信封：下游（Router / 命令 / 测试）
             # 只需判断 available，无需区分 list 与 dict 两种成功形态。
-            # 脱敏在 _guard 之外执行，故必须用 _apply_mask 兜住：若某一行的形状异常
-            # （未来 schema 演进导致脱敏函数抛错），不能让整次采集失败——
-            # 这正是本模块开头声明的不变量。
-            "by_model": _apply_mask(by_model, self._masker.mask_model_identity),
-            "by_request_name": _apply_mask(by_name, self._masker.mask_by_request_name_row),
-            "by_stream": _apply_mask(by_stream, self._masker.mask_by_stream_row),
+            # Projection stays outside _guard and is isolated per segment.
+            "by_model": _project_rows(by_model, self._projector.project_model_identity),
+            "by_request_name": _project_rows(by_name, self._projector.project_request_name_row),
+            "by_stream": _project_rows(by_stream, self._projector.project_stream_row),
             "cache_hit_rate": cache,
         }
 
@@ -213,14 +210,14 @@ class TelemetryCollector:
         )
         if not result.get("available"):
             return {"enabled": True, **result}
-        # 脱敏同样要兜底：mask_recent_request 一旦抛错不得让整次采集失败。
+        # Keep the recent-request allowlist isolated from failures in other segments.
         try:
-            requests = [self._masker.mask_recent_request(r) for r in result["data"]]
+            requests = [self._projector.project_recent_request(r) for r in result["data"]]
         except Exception as exc:
-            logger.warning(f"遥测脱敏失败，明细段降级: {type(exc).__name__}: {exc}")
+            logger.warning(f"遥测字段投影失败，明细段降级: {type(exc).__name__}: {exc}")
             requests = None
         if requests is None:
-            return {"enabled": True, **_unavailable("masking failed")}
+            return {"enabled": True, **_unavailable("projection failed")}
         return {
             "enabled": True,
             "available": True,
@@ -280,11 +277,11 @@ class TelemetryCollector:
         if active.get("available"):
             try:
                 entries = [
-                    self._masker.mask_chatter_entry(k, v) for k, v in active["data"].items()
+                    self._projector.project_chatter_entry(k, v) for k, v in active["data"].items()
                 ]
             except Exception as exc:
-                logger.warning(f"遥测脱敏失败，已绑定流段降级: {type(exc).__name__}: {exc}")
-                active_out = _unavailable("masking failed")
+                logger.warning(f"遥测字段投影失败，已绑定流段降级: {type(exc).__name__}: {exc}")
+                active_out = _unavailable("projection failed")
             else:
                 active_out = {
                     "available": True,

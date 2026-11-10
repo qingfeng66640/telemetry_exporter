@@ -12,9 +12,7 @@ _SUM_FIELDS = (
     "total_prompt_tokens", "total_completion_tokens", "total_tokens",
     "total_cache_hit_tokens", "total_cache_miss_tokens", "total_cost",
 )
-_MODEL_KEYS = (
-    "model_name", "model_identifier", "api_provider", "api_provider_hash",
-)
+_MODEL_KEYS = ("model_name", "model_identifier", "api_provider")
 # request_name 的附属身份集合也必须有界，否则仅限制行数仍会持续增长。
 MAX_IDENTITY_VALUES = 20
 

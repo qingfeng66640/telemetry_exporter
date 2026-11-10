@@ -508,7 +508,7 @@ ok               = not (scheduler_stale or scheduler_dead)
 |---|---|
 | 超时 | `"timeout after 5.0s"` |
 | 取数抛异常 | `"OperationalError"`（**仅异常类型名**） |
-| 脱敏抛异常 | `"masking failed"` |
+| 白名单投影抛异常 | `"projection failed"` |
 | `runtime.*` 不可用 | `"unavailable"` |
 
 `reason` 不保证是异常类型名：超时、禁用、源重置等会使用固定短字符串
@@ -569,40 +569,22 @@ ok               = not (scheduler_stale or scheduler_dead)
 | `total_prompt_tokens` / `total_completion_tokens` / `total_tokens` | token |
 | `total_cache_hit_tokens` | 缓存命中 token |
 | `total_cost` / `avg_latency` | 成本与延迟 |
-| `model_name` / `model_identifier` | 原始模型名称 / 模型 ID，始终明文 |
-| `api_provider_hash`（默认）/ `api_provider`（显式开启） | 旧字段实际是 base URL，沿用 URL 脱敏设置；不等同于 `provider_id` |
+| `model_name` / `model_identifier` | 原始模型名称 / 模型 ID，按源值输出 |
+| `api_provider` | legacy 旧字段，实际为 base URL，按源值输出；不是安全的供应商别名 `provider_id` |
 
-`model_name` 与 `model_identifier` 始终按原字段和值输出，不受 `expose_model_identity`
-或 `hash_identifiers` 控制；因此本地快照与 legacy 外发会直接暴露模型选型。
-
-> ⚠️ 旧字段 `api_provider` 在框架侧实际存的是 **`base_url`**（见
-> `src/kernel/llm/observation.py:181`），不是安全的供应商别名 `provider_id`。
-> 默认 `expose_model_identity = false` 时，该 URL 从字段移除并替换为
-> `api_provider_hash`；只有 `hash_identifiers = true`（默认）时它才是真哈希。
-> 若关闭 `hash_identifiers`，`api_provider_hash` 键仍存在但值是明文。
-> 开启 `expose_model_identity` 会直接暴露 URL，可能是内网反代地址
-> （如 `http://192.168.1.50:8000/v1`）。可靠 v2 中没有可信供应商别名时 `provider_id` 为 null。
+客户端不对模型身份、`request_name` 或 base URL 做哈希。`stream_id` 在框架源头已为哈希值，
+客户端只原样透传。legacy 会发送 `api_provider` 原值（base URL）；v2 协议不携带该 URL，
+缺少可信供应商别名时 `provider_id` 为 null。
 
 #### 3.3.3 `llm.by_request_name.data[]`
 
-除计数/token/成本外，含 `request_name`。该字段**按下方策略脱敏**：
-
-1. 先剥离末尾已知常量后缀 `context_compression`
-   （来自 `src/core/utils/context_compression.py:194`，框架无条件追加）；
-2. 若主体匹配「常量前缀 + 外部变体」形态（当前仅 `sub_agent`），
-   保留前缀、哈希变体；
-3. 整串匹配 `^[a-z][a-z0-9_]*$` 视为常量功能名，原样保留；
-4. **其余一律整体哈希。**
-
-例：`sub_agent:alice:context_compression` → `sub_agent:h_<hash>:context_compression`；
-`booku_memory_embedding` → 原样保留；`a:b:c:d` → 整串哈希。
-
-> 策略第 3 步的已知局限：`admin`、`root`、`password` 等纯小写单词会被
-> 视为常量原样保留。**不要把用户输入直接配置成 request_name**。
+除计数/token/成本外，含 `request_name`。该字段作为请求来源标签，不做哈希或分段替换；
+包括冒号、外部变体及框架追加的后缀。v2 将 ASCII 控制字符转义为 `\uXXXX`，并将字段按字符限制在 256 字符；
+legacy 快照保留完整源值。接收方可据此展示请求来源；不要在其中放入凭据或其他不应发送的数据。
 
 #### 3.3.4 `llm.by_stream.data[]`
 
-含 `stream_id`（已加盐哈希）、`total_requests`、token 统计、
+含框架源头已哈希且客户端原样透传的 `stream_id`、`total_requests`、token 统计、
 `total_cache_hit` / `total_cache_miss`、`cache_hit_rate`、`total_cost`。
 
 > 该段由框架 SQL 直接返回，**无行数上限**；聊天流数量极大时单条快照会变大。
@@ -635,9 +617,9 @@ ok               = not (scheduler_stale or scheduler_dead)
       "cache_hit_tokens": 30, "cache_miss_tokens": 70,
       "cost": 0.0012, "latency": 1.5, "success": true,
       "stream_id": "h_a1b2c3d4e5f6a7b8",
-      "request_name": "chat",
+      "request_name": "sub_agent:alice:context_compression",
       "model_name": "Model-X", "model_identifier": "vendor:model-x",
-      "api_provider_hash": "h_..."
+      "api_provider": "https://provider.example/v1"
     }
   ]
 }
@@ -649,10 +631,10 @@ ok               = not (scheduler_stale or scheduler_dead)
 { "enabled": true, "available": false, "reason": "timeout after 5.0s" }
 ```
 
-**③ 脱敏失败**（行形状异常导致白名单裁剪抛错）
+**③ 投影失败**（行形状异常导致白名单投影抛错）
 
 ```json
-{ "enabled": true, "available": false, "reason": "masking failed" }
+{ "enabled": true, "available": false, "reason": "projection failed" }
 ```
 
 后两种都只影响明细段，其余段照常产出。
@@ -916,37 +898,11 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 统计未启用、取数失败或超时同样返回不可用信封，而不是伪造全零增量。
 生产消费与去重规则见 [`RECEIVER_GUIDE.md` §2 / §5](RECEIVER_GUIDE.md)。
 
-## 4. 标识符脱敏规范
+## 4. 身份字段传递
 
-### 4.1 哈希格式
-
-| 项 | 值 |
-|---|---|
-| 算法 | SHA-256 |
-| 输出 | `h_` + 前 16 位十六进制（64 bit） |
-| 盐 | `privacy.hash_salt`，留空则 `secrets.token_hex(16)`（进程内随机） |
-
-同进程内同一标识符哈希稳定 → 可跨快照关联同一会话。
-默认随机盐下**跨重启不可关联**；配固定盐则可跨重启关联
-（⚠️ 此时持有盐的一方可对候选 ID 做字典比对）。
-
-### 4.2 64 bit 是否够用
-
-生日界 `P ≈ n² / 2^65`（64 bit 输出空间）：
-
-| 流数量级 | 碰撞概率 |
-|---|---|
-| 10⁴ | 2.7 × 10⁻¹² |
-| 10⁵ | 2.7 × 10⁻¹⁰ |
-| 10⁶ | 2.7 × 10⁻⁸ |
-
-单实例生命周期内的聊天流通常在 10³–10⁵，碰撞可忽略。
-碰撞的后果是归因失真（两个流聚合成一行），**不是隐私泄漏**。
-
-### 4.3 这是假名化，不是匿名化
-
-同一进程内的哈希稳定 → 接收方可长期追踪同一会话的时间线。
-这是为可观测性刻意付出的代价，见 `README.md` 的隐私小节。
+客户端不对 `model_name`、`model_identifier`、`request_name` 或 base URL 做哈希。
+`stream_id` 在框架源头已哈希，客户端按原值透传。legacy 快照与外发会包含原始
+`api_provider` / `base_urls`；v2 协议不携带 base URL。不要在请求名或供应商 URL 中放凭据。
 
 ## 5. 异常与排查
 

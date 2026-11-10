@@ -24,7 +24,7 @@ logger = get_logger("telemetry_exporter")
 #: ``sys.modules`` 中的插件模块（``plugin_manager.py:376``），使下次导入
 #: 产生全新的类对象。reload 后 isinstance 必然失败，配置会被静默回落成
 #: 默认值（外发 URL、auth、前缀等定制项全部丢失）。
-_REQUIRED_SECTIONS = ("collector", "privacy", "http_server", "exporter")
+_REQUIRED_SECTIONS = ("collector", "http_server", "exporter")
 
 
 def _looks_like_config(config: object) -> bool:

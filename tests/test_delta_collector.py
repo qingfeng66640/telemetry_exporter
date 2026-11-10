@@ -14,7 +14,7 @@ from src.kernel.llm.stats.config import LLMStatsConfig
 from src.kernel.llm.stats.database import LLMStatsDatabase
 from telemetry_exporter import delta_collector as module
 from telemetry_exporter.delta_collector import DeltaCollector, SEMANTIC
-from telemetry_exporter.masker import IdentifierMasker
+from telemetry_exporter.projector import TelemetryProjector
 
 
 @pytest.fixture()
@@ -26,7 +26,7 @@ async def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     clock = SimpleNamespace(now=2000.0)
     monkeypatch.setattr(module, '_get_collector', lambda: stats)
     monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: clock.now))
-    delta = DeltaCollector(IdentifierMasker(hash_enabled=True, salt='test', expose_model=False))
+    delta = DeltaCollector(TelemetryProjector())
     try:
         yield database, stats, clock, delta
     finally:
@@ -96,11 +96,14 @@ async def test_identical_and_old_request_timestamps_are_not_lost(source: tuple[A
     assert by_model['model_name'] == 'secret-model'
     assert by_model['model_identifier'] == 'secret-model'
     assert 'model_name_hash' not in by_model and 'model_identifier_hash' not in by_model
-    assert 'api_provider_hash' in by_model
+    assert by_model['api_provider'] == 'secret-provider'
+    assert 'api_provider_hash' not in by_model
     by_name = data['by_request_name'][0]
+    assert by_name['request_name'] == 'chat'
     assert by_name['model_identifiers'] == ['secret-model']
     assert by_name['model_names'] == ['secret-model']
-    assert 'secret-provider' not in str(data)
+    assert by_name['base_urls'] == ['secret-provider']
+    assert 'api_provider_hash' not in str(data) and 'base_urls_hash' not in str(data)
     clock.now += 1
     assert (await delta.collect())['data']['summary']['total_tokens'] == 0
 

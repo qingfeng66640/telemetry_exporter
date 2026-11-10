@@ -40,14 +40,14 @@ def segment(
         "average_request_interval_seconds": (end - start) / (count - 1) if count > 1 else 0,
         "first_request_at": start, "last_request_at": end,
         "model_identifier": model, "model_identifiers": [model],
-        "model_names": [model], "base_urls_hash": ["h_provider"],
+        "model_names": [model], "base_urls": ["https://provider.example/v1"],
     })
     return {"available": True, "data": {
         "window_start": start, "window_end": end, "partial": partial,
         "summary": summary,
         "by_model": [{
             **summary, "model_name": model, "model_identifier": model,
-            "api_provider_hash": "h_provider",
+            "api_provider": "https://provider.example/v1",
         }],
         "by_request_name": [by_name],
     }}

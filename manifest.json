@@ -3,7 +3,7 @@
     "version": "1.0.0",
     "display_name": "遥测导出器",
     "summary": "采集核心运行信息、LLM 请求总览与活跃聊天流，支持只读 HTTP 端点与自建端点外发",
-    "description": "通过插件 API 读取 LLM 统计（token/缓存/成本/延迟）、活跃 chatter、聊天流清单、已加载插件与事件计数，并经集中登记的不合规引用读取 watchdog/task_manager/stream_loop 运行状态。快照默认哈希化 stream_id 等标识符，可通过本地只读 HTTP 端点查看，或按周期 POST 到自建端点。",
+    "description": "通过插件 API 读取 LLM 统计（token/缓存/成本/延迟）、活跃 chatter、聊天流清单、已加载插件与事件计数，并经集中登记的不合规引用读取 watchdog/task_manager/stream_loop 运行状态。身份字段按源值传递；框架已哈希的 stream_id 不会重复哈希。快照可通过本地只读 HTTP 端点查看，或按周期 POST 到自建端点。",
     "author": "qf",
     "maintainers": [
         "qf"

@@ -14,7 +14,7 @@ from typing import Any
 from src.app.plugin_system.api.log_api import get_logger
 
 from .delta_records import MAX_MODEL_ROWS, MAX_REQUEST_NAME_ROWS, RecordAggregate
-from .masker import IdentifierMasker
+from .projector import TelemetryProjector
 
 logger = get_logger(__name__)
 SEMANTIC = 'committed_records_since_observation'
@@ -37,9 +37,9 @@ def _get_collector() -> Any:
 class DeltaCollector:
     """有界分页读取固定ID上界，三个维度共享已读取的同一批行。"""
 
-    def __init__(self, masker: IdentifierMasker | None = None) -> None:
+    def __init__(self, projector: TelemetryProjector | None = None) -> None:
         """水位不持久化；重新加载时重新输出partial基线。"""
-        self._masker = masker
+        self._projector = projector
         self._last_collected_at: float | None = None
         self._last_record_id: int | None = None
         self._database: Any = None
@@ -105,10 +105,10 @@ class DeltaCollector:
             raise ValueError('missing observation boundary')
         aggregate, seen = await self._read_interval(database, lower, upper, start, now, limited_history)
         data = aggregate.result()
-        if self._masker is not None:
-            data['by_model'] = [self._masker.mask_model_identity(row) for row in data['by_model']]
+        if self._projector is not None:
+            data['by_model'] = [self._projector.project_model_identity(row) for row in data['by_model']]
             data['by_request_name'] = [
-                self._masker.mask_by_request_name_row(row) for row in data['by_request_name']
+                self._projector.project_request_name_row(row) for row in data['by_request_name']
             ]
         # 非基线段的ID缺口表示未读数据已被清理等覆盖不足，不能宣称完整。
         data.update(window_start=start, window_end=now, partial=baseline or seen != upper - lower,

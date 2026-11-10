@@ -20,7 +20,7 @@ from .delta_collector import DeltaCollector
 from .config import TelemetryExporterConfig
 from .exporter import TelemetryExporter
 from .log_counter import LogCounterSubscriber
-from .masker import IdentifierMasker
+from .projector import TelemetryProjector
 from .registry import (
     NON_INFLIGHT_COMPLIANCE_NOTE,
     NON_SCHEDULING_COMPLIANCE_NOTE,
@@ -45,12 +45,7 @@ class TelemetryHub:
         delivery = getattr(config, "delivery", None)
         self._v2_mode = getattr(delivery, "mode", "legacy") == "reliable_v2"
         self._v2_runtime: Any = None
-        privacy = config.privacy
-        masker = IdentifierMasker(
-            hash_enabled=privacy.hash_identifiers,
-            salt=privacy.hash_salt,
-            expose_model=privacy.expose_model_identity,
-        )
+        projector = TelemetryProjector()
         # 日志计数订阅器：仅在配置开启时创建并注入采集器。
         # 订阅本身是 async（create_temporary_handler 是协程），故真正的
         # 订阅动作在 hub.start() 里完成——Hub 的构造是同步的，不能 await。
@@ -60,12 +55,12 @@ class TelemetryHub:
         # 区间增量采集器：维护"上次采集时刻"，每次对 (last, now) 区间做聚合。
         # 与滑动窗口的 llm.summary 互不干扰。
         self._delta_collector = (
-            DeltaCollector(masker=masker)
+            DeltaCollector(projector=projector)
             if config.collector.collect_llm_delta and not self._v2_mode
             else None
         )
         self._collector = TelemetryCollector(
-            masker=masker,
+            projector=projector,
             source_timeout=config.collector.source_timeout_seconds,
             recent_limit=0 if self._v2_mode else config.collector.recent_limit,
             log_subscriber=self._log_subscriber,
