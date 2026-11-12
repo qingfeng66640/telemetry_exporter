@@ -16,13 +16,15 @@ from typing import Any
 from src.app.plugin_system.api.log_api import get_logger
 
 from .collector import TelemetryCollector
-from .delta_collector import DeltaCollector
 from .config import TelemetryExporterConfig
-from .exporter import TelemetryExporter
+from .delta_collector import DeltaCollector
 from .log_counter import LogCounterSubscriber
+from .observation_paths import validate_observation_path
+from .observation_store import PAGE_BYTES
+from .observations import ObservationRuntime
 from .projector import TelemetryProjector
+from .v2_codec import canonical_bytes
 from .registry import (
-    NON_INFLIGHT_COMPLIANCE_NOTE,
     NON_SCHEDULING_COMPLIANCE_NOTE,
     CollectorScheduler,
     SnapshotRegistry,
@@ -42,9 +44,11 @@ class TelemetryHub:
         """
 
         self._config = config
-        delivery = getattr(config, "delivery", None)
-        self._v2_mode = getattr(delivery, "mode", "legacy") == "reliable_v2"
         self._v2_runtime: Any = None
+        self._observation_runtime: ObservationRuntime | None = None
+        self._log_tail_pending: dict[str, Any] | None = None
+        self._log_tail_saved = False
+        self._stop_lock = asyncio.Lock()
         projector = TelemetryProjector()
         # 日志计数订阅器：仅在配置开启时创建并注入采集器。
         # 订阅本身是 async（create_temporary_handler 是协程），故真正的
@@ -56,13 +60,13 @@ class TelemetryHub:
         # 与滑动窗口的 llm.summary 互不干扰。
         self._delta_collector = (
             DeltaCollector(projector=projector)
-            if config.collector.collect_llm_delta and not self._v2_mode
+            if config.collector.collect_llm_delta
             else None
         )
         self._collector = TelemetryCollector(
             projector=projector,
             source_timeout=config.collector.source_timeout_seconds,
-            recent_limit=0 if self._v2_mode else config.collector.recent_limit,
+            recent_limit=config.collector.recent_limit,
             log_subscriber=self._log_subscriber,
             delta_collector=self._delta_collector,
         )
@@ -70,17 +74,11 @@ class TelemetryHub:
         self._scheduler = CollectorScheduler(
             interval=config.collector.interval_seconds, registry=self._registry
         )
-        self._exporter = TelemetryExporter(
-            config.exporter,
-            instance_id=config.exporter.instance_id,
-            agent_name=config.exporter.agent_name,
-        )
         self._http_enabled = config.http_server.enabled
         self._http_prefix = self._normalize_prefix(config.http_server.prefix)
         self._allow_on_demand = config.http_server.allow_on_demand
         self._require_auth = config.http_server.require_auth
         self._scheduling_note = NON_SCHEDULING_COMPLIANCE_NOTE
-        self._inflight_note = NON_INFLIGHT_COMPLIANCE_NOTE
         self._inflight: asyncio.Future[dict[str, Any]] | None = None
         self._v2_inflight: asyncio.Future[dict[str, Any]] | None = None
         self._inflight_tasks: set[asyncio.Future[dict[str, Any]]] = set()
@@ -145,27 +143,45 @@ class TelemetryHub:
 
         return self._scheduler
 
-    @property
-    def exporter(self) -> TelemetryExporter:
-        """HTTP 外发器。"""
-
-        return self._exporter
-
-    @property
-    def v2_mode(self) -> bool:
-        """可靠模式和旧外发器互斥；缺失新增配置段时保持 legacy。"""
-        return self._v2_mode
-
     def delivery_status(self) -> dict[str, Any]:
         """只返回安全缓存，不在 HTTP/heartbeat 状态请求里访问 SQLite。"""
-        if not self._v2_mode:
-            return {"mode": "legacy"}
         if self._v2_runtime is None:
             return {
                 "mode": "reliable_v2", "running": False, "state": "not_configured",
                 "attribution_status": "unknown", "attribution_complete": False,
             }
         return self._v2_runtime.status()
+
+    def observation_status(self) -> dict[str, Any]:
+        """只发布非计费观测的安全缓存，不读取SQLite或源正文。"""
+        if self._observation_runtime is None:
+            return {"running": False, "billing": False, "state": "not_configured"}
+        status = dict(self._observation_runtime.status())
+        status["log_tail_not_admitted"] = self._log_tail_pending is not None
+        return status
+
+    async def read_observations(
+        self, *, limit: int = 20, cursor: str | None = None, kind: str | None = None,
+    ) -> dict[str, Any]:
+        """统一管理员查询信封，配置未启用时不打开数据库。"""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid_observation_limit")
+        if self._observation_runtime is None:
+            return {"data": [], "meta": {"billing": False, "state": "not_configured",
+                    "next_cursor": None}}
+        try:
+            page = await self._observation_runtime.list_observations(limit, cursor, kind)
+        except RuntimeError as exc:
+            raise ValueError("invalid_observation_query") from exc
+        response = {"data": list(page["items"]), "meta": {"billing": False,
+                    "next_cursor": page["next_cursor"], "source": "local_observation_outbox"}}
+        # Store内部信封与HTTP的data/meta不同，按最终compact UTF-8字节预算裁页。
+        while len(canonical_bytes(response)) > PAGE_BYTES:
+            response["data"].pop()
+            if not response["data"]:
+                raise ValueError("observation_page_capacity")
+            response["meta"]["next_cursor"] = response["data"][-1]["cursor"]
+        return response
 
     def resume_v2_credentials(self) -> bool:
         """只可人工重试当前鉴权；绝不换 writer 抢回 fenced 流。"""
@@ -202,22 +218,16 @@ class TelemetryHub:
         return self._scheduling_note
 
     @property
-    def inflight_note(self) -> str:
-        """在途采集任务（single-flight）的合规性说明。"""
-
-        return self._inflight_note
-
-    @property
     def compliance_notes(self) -> list[str]:
         """全部需登记的不合规引用说明。"""
 
-        return [self._scheduling_note, self._inflight_note]
+        return [self._scheduling_note]
 
     async def collect_once(self) -> dict[str, Any]:
         """公开按需入口：v2 同时观察明细；内部快照回调不反向调用此入口。"""
         if self._stopped:
             raise RuntimeError("telemetry_exporter 正在卸载，已拒绝新的采集请求")
-        if not self._v2_mode or self._v2_runtime is None:
+        if self._v2_runtime is None:
             return await self._collect_snapshot_once()
         task = self._v2_inflight
         if task is None or task.done():
@@ -257,7 +267,7 @@ class TelemetryHub:
         return snapshot
 
     async def _collect_snapshot_once(self) -> dict[str, Any]:
-        """执行一次快照采集、入库并尝试旧模式外发（single-flight）。
+        """执行一次本地快照采集并入库（single-flight）。
 
         并发的采集请求被合并：定时任务、``GET /collect``、``/telemetry collect``
         与 ``Service.collect()`` 共享同一次进行中的采集。端点默认无鉴权，
@@ -287,17 +297,13 @@ class TelemetryHub:
             # 已有采集在途：等它完成，直接复用其结果。
             return await asyncio.shield(task)
 
-        # 不合规引用：裸 asyncio.ensure_future 违反「后台任务走 task_manager」的规约，
-        # 见 NON_INFLIGHT_COMPLIANCE_NOTE。框架未提供受治理的「一次性任务」出口。
-        if self._v2_mode:
-            from src.kernel.concurrency import get_task_manager
+        # TaskManager owns the collection task; this reference supports Hub shutdown.
+        from src.kernel.concurrency import get_task_manager
 
-            task = get_task_manager().create_task(
-                self._collect_and_store(), name="telemetry_v2_snapshot", daemon=True,
-            ).task
-            assert task is not None
-        else:
-            task = asyncio.ensure_future(self._collect_and_store())
+        task = get_task_manager().create_task(
+            self._collect_and_store(), name="telemetry_snapshot", daemon=True,
+        ).task
+        assert task is not None
         self._inflight = task
         self._track_inflight(task)
         try:
@@ -308,11 +314,7 @@ class TelemetryHub:
                 self._inflight = None
 
     def _track_inflight(self, task: "asyncio.Future[dict[str, Any]]") -> None:
-        """把在途采集登记到 task_manager，使其在插件卸载时可被追踪。
-
-        ``task_manager`` 只接受协程，无法接管已创建的 Future；
-        因此这里仅**登记**引用用于卸载时取消，不改变任务的执行主体。
-        登记本身失败不影响采集。
+        """保留已由 task_manager 托管的采集任务引用，供插件卸载时取消。
 
         Args:
             task: 在途采集任务
@@ -322,7 +324,7 @@ class TelemetryHub:
         task.add_done_callback(self._inflight_tasks.discard)
 
     async def _collect_and_store(self) -> dict[str, Any]:
-        """执行一次真实采集、入库并尝试外发。
+        """执行一次真实采集并入库。
 
         Returns:
             遥测快照
@@ -337,111 +339,206 @@ class TelemetryHub:
             )
             raise
         self._registry.store(snapshot)
-        await self._try_export(snapshot)
+        if self._observation_runtime is not None:
+            logs = snapshot.get("logs")
+            if isinstance(logs, dict) and logs.get("available") is True and isinstance(logs.get("data"), dict):
+                await self._observation_runtime.capture_log_snapshot(logs["data"])
         return snapshot
 
-    async def _try_export(self, snapshot: dict[str, Any]) -> None:
-        """尝试外发，失败不向上抛出。
-
-        ``_stopped`` 的检查放在**紧邻 await 之前**：若放在调用方
-        （``_collect_and_store``）里，检查与实际发包之间存在时间窗，
-        ``stop()`` 恰好落入该窗口时快照仍会出境——而插件账本毫不知情
-        （``_last_sent_at`` 未更新、失败计数为 0），运维无从察觉。
-
-        Args:
-            snapshot: 遥测快照
-        """
-
-        if self._v2_mode or not self._exporter.active:
+    async def _start_observations(self) -> None:
+        """显式启用后才打开插件自有库；源和事实Spool路径始终排除。"""
+        settings = getattr(self._config, "observations", None)
+        if settings is None or not settings.enabled:
             return
-        if self._stopped:
-            # 插件已进入卸载流程：快照已入库，但绝不再发往外部端点，
-            # 否则重载时可能用旧配置发出一条。
-            logger.debug("插件正在卸载，跳过本次外发")
-            return
-        try:
-            await self._exporter.send(snapshot)
-        except Exception as exc:  # pragma: no cover - exporter 内部已兜底
-            logger.warning(f"外发异常已忽略: {type(exc).__name__}: {exc}")
+        from .v2_source import _get_collector
+
+        collector = _get_collector()
+        database = getattr(collector, "_db", None)
+        source_config = getattr(database, "_config", None)
+        source_path = getattr(source_config, "db_path", None)
+        if source_path is None:
+            # 只读取框架默认路径元数据，绝不打开/更改源文件。
+            from src.kernel.llm.stats.config import LLMStatsConfig
+
+            source_path = LLMStatsConfig().db_path
+        path = validate_observation_path(
+            settings.store_path, spool_path=self._config.delivery.spool_path,
+            source_path=source_path,
+        )
+        if self._observation_runtime is None:
+            transport = self._v2_runtime.transport if self._v2_runtime is not None else None
+            self._observation_runtime = ObservationRuntime(
+                path, settings.max_bytes,
+                sender=transport.send_observation if transport is not None else None,
+                can_send=lambda: bool(not self._stopped and self._v2_runtime is not None
+                    and self._v2_runtime.status().get("running")
+                    and self._v2_runtime.transport.pause_reason is None),
+                interval_seconds=settings.upload_interval_seconds,
+            )
+        await self._observation_runtime.start()
+        if not self._observation_runtime.status().get("store_available"):
+            raise RuntimeError("observation_store_unavailable")
 
     async def start(self) -> None:
-        """启动定时采集并建立日志计数订阅。
+        """Start only after prior host-owned cleanup has retired successfully."""
+        from .lifecycle import recover_pending
 
-        复位 ``_stopped``：该标志是单向闩锁，若复用同一 Hub 做 restart
-        而不复位，之后所有外发都会被永久静默跳过。
-
-        日志计数订阅需要 await（``create_temporary_handler`` 是协程），
-        故本方法为 async。订阅失败**不阻断启动**——降级为「日志计数不可用」，
-        其余采集与外发照常工作。
-        """
-
+        await recover_pending()
         self._stopped = False
+        self._log_tail_saved = False
         subscriber = self._log_subscriber
         if subscriber is not None:
             await subscriber.start()
-        if self._v2_mode:
-            delivery = self._config.delivery
+        delivery = self._config.delivery
+        if delivery.enabled and delivery.server_url.strip():
             try:
-                if self._config.exporter.enabled and delivery.server_url.strip():
-                    # 延迟导入/构造：只有明确启用后才允许打开运行数据目录。
-                    from .v2_runtime import V2Runtime
+                from .v2_runtime import V2Runtime
 
-                    if self._v2_runtime is None:
-                        self._v2_runtime = V2Runtime(
-                            self._config, snapshot_collector=self._collect_snapshot_once,
-                            health_collector=self._collect_health_snapshot,
-                        )
-                    await self._v2_runtime.start()
+                if self._v2_runtime is None:
+                    self._v2_runtime = V2Runtime(
+                        self._config, snapshot_collector=self._collect_snapshot_once,
+                        health_collector=self._collect_health_snapshot,
+                    )
+                await self._v2_runtime.start()
+                await self._start_observations()
             except BaseException:
                 self._stopped = True
-                if subscriber is not None:
-                    await subscriber.stop()
+                try:
+                    await self.stop()
+                except BaseException:
+                    from .lifecycle import retain_cleanup
+
+                    retain_cleanup(self)
                 raise
             return
+        try:
+            await self._start_observations()
+        except BaseException:
+            self._stopped = True
+            try:
+                await self.stop()
+            except BaseException:
+                from .lifecycle import retain_cleanup
+
+                retain_cleanup(self)
+            raise
         self._scheduler.start(self.collect_once)
+
+    async def release_for_restart(self) -> None:
+        """宿主取消时只退休资源；未接管内存样本不冒充持久成功。
+
+        与正常 stop 不同，尾部拒收不阻止关闭观测库。原冻结事实批次
+        留给重启后的幂等重放；未接管日志尾部仅在旧 Hub 中明确保留。
+        """
+        async with self._stop_lock:
+            self._stopped = True
+            errors: list[BaseException] = []
+            try:
+                await self._scheduler.stop()
+            except BaseException as exc:
+                errors.append(exc)
+            pending = {task for task in self._inflight_tasks if not task.done()}
+            if self._v2_inflight is not None and not self._v2_inflight.done():
+                pending.add(self._v2_inflight)
+            for task in pending:
+                task.cancel()
+            if pending:
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException as exc:
+                    errors.append(exc)
+            self._inflight_tasks.clear()
+            self._inflight = self._v2_inflight = None
+            if self._log_subscriber is not None:
+                try:
+                    final = await self._log_subscriber.stop()
+                    if not self._log_tail_saved and self._log_tail_pending is None and isinstance(final, dict):
+                        self._log_tail_pending = final
+                except BaseException as exc:
+                    errors.append(exc)
+                    if self._log_tail_pending is None:
+                        self._log_tail_pending = self._log_subscriber.last_stop_snapshot()
+            observations = self._observation_runtime
+            if observations is not None:
+                # 终端退休不再启动接管写入；正常stop已尝试过的内存尾部仍明确保留。
+                try:
+                    await observations.stop()
+                except BaseException as exc:
+                    errors.append(exc)
+            if self._v2_runtime is not None:
+                try:
+                    await self._v2_runtime.release_for_restart()
+                except BaseException as exc:
+                    errors.append(exc)
+            if self._log_tail_pending is not None:
+                logger.warning("宿主退出时日志尾部未被持久接管；重启不能保证恢复此内存样本")
+            if errors:
+                raise errors[0]
 
     async def stop(self) -> None:
         """停止后台工作：定时采集 + 在途采集 + 日志计数订阅。
 
-        先置 ``_stopped`` 让在途采集跳过后续外发，再取消调度任务，
-        最后取消仍在跑的在途采集——否则插件卸载后旧 Hub 仍可能
-        拿着旧配置向端点发出一条数据。
+        先置 ``_stopped`` 拒绝新的采集请求，再结算按需 v2 任务并停止
+        可靠投递运行时与本地调度器，最后取消仍在跑的本地采集。
 
         取消在途任务的部分用 ``try/finally`` 包裹：``_scheduler.stop()``
         若抛错，不能顺带跳过取消，否则会遗留不受追踪的孤儿任务。
         """
 
-        self._stopped = True
-        try:
+        async with self._stop_lock:
+            self._stopped = True
+            errors: list[BaseException] = []
             try:
-                if self._v2_runtime is not None:
-                    try:
-                        # 按需明细采集也可能持有 Spool；先取消结算，再关闭 runtime。
-                        task = self._v2_inflight
-                        if task is not None and not task.done():
-                            task.cancel()
-                            await asyncio.gather(task, return_exceptions=True)
-                    finally:
-                        self._v2_inflight = None
-                        await self._v2_runtime.stop()
-            finally:
                 await self._scheduler.stop()
-        finally:
-            pending = [t for t in self._inflight_tasks if not t.done()]
+            except BaseException as exc:
+                errors.append(exc)
+            pending = {task for task in self._inflight_tasks if not task.done()}
+            if self._v2_inflight is not None and not self._v2_inflight.done():
+                pending.add(self._v2_inflight)
             for task in pending:
                 task.cancel()
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            self._inflight_tasks.clear()
-            self._inflight = None
-            # 退订日志计数放在最后：确保退订前产生的事件已被计入。
-            # 退订失败不影响其它清理（Hub 已标记 _stopped，不会再采集）。
-            subscriber = self._log_subscriber
-            if subscriber is not None:
                 try:
-                    await subscriber.stop()
-                except Exception as exc:
-                    logger.warning(f"日志计数退订失败（可忽略）: {type(exc).__name__}")
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException as exc:
+                    errors.append(exc)
+            self._inflight_tasks.clear()
+            self._inflight = self._v2_inflight = None
+            # 观测库仍开启时先保存已收到的日志尾部；重入失败保留同一快照。
+            if self._log_subscriber is not None:
+                try:
+                    final = await self._log_subscriber.stop()
+                    if not self._log_tail_saved and self._log_tail_pending is None and isinstance(final, dict):
+                        self._log_tail_pending = final
+                except BaseException as exc:
+                    errors.append(exc)
+                    if self._log_tail_pending is None:
+                        self._log_tail_pending = self._log_subscriber.last_stop_snapshot()
+            observations = self._observation_runtime
+            tail_saved = self._log_tail_pending is None or observations is None
+            if observations is not None and self._log_tail_pending is not None:
+                try:
+                    result = await observations.capture_log_snapshot(self._log_tail_pending)
+                    if not result.get("durable"):
+                        raise RuntimeError("log_tail_not_admitted")
+                    self._log_tail_pending = None
+                    self._log_tail_saved = True
+                    tail_saved = True
+                except BaseException as exc:
+                    errors.append(exc)
+            if observations is not None and tail_saved:
+                try:
+                    await observations.stop()
+                except BaseException as exc:
+                    errors.append(exc)
+            # 即使观测或日志关闭失败，仍尝试事实lane的本地结算，不再发网。
+            if self._v2_runtime is not None:
+                try:
+                    await self._v2_runtime.stop()
+                except BaseException as exc:
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
 
 
 #: 全局单例。未配置时为 None，由各组件在访问时给出明确错误而不是直接崩。

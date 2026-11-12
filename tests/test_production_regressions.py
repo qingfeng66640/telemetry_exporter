@@ -113,15 +113,15 @@ async def test_slow_real_log_handler_respects_source_timeout() -> None:
         await subscriber.stop()
 
 
-async def test_hub_still_stores_and_exports_when_both_new_sources_timeout(
+async def test_hub_stores_when_sources_timeout_without_legacy_outbound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """完整 Hub 不被新数据源卡死；其余段与外发路径仍继续执行。"""
+    """Snapshot collection continues after source timeouts without any v1 sender."""
     config = TelemetryExporterConfig()
     config.collector.interval_seconds = 0
     config.collector.source_timeout_seconds = .1
-    config.exporter.enabled = True
-    config.exporter.endpoint = 'https://not-contacted.invalid/ingest'
+    config.delivery.enabled = True
+
     hub = TelemetryHub(config)
     blocker = asyncio.Event()
 
@@ -135,12 +135,13 @@ async def test_hub_still_stores_and_exports_when_both_new_sources_timeout(
     for name in ('collect_llm', 'collect_runtime', 'collect_plugins', 'collect_streams',
                  'collect_events', 'collect_llm_recent'):
         monkeypatch.setattr(hub.collector, name, AsyncMock(return_value={}))
-    sender = AsyncMock(return_value=True)
-    monkeypatch.setattr(hub.exporter, 'send', sender)
+
+
     try:
         result = await asyncio.wait_for(hub.collect_once(), timeout=.5)
         assert not result['llm_delta']['available'] and not result['logs']['available']
         assert hub.registry.stats()['collect_count'] == 1
-        sender.assert_awaited_once_with(result)
+        assert hub._v2_runtime is None
+        assert hub.delivery_status()["state"] == "not_configured"
     finally:
         await hub.stop()

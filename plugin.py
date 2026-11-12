@@ -16,7 +16,7 @@ from .service import TelemetryService
 
 logger = get_logger("telemetry_exporter")
 
-#: 判定配置对象是否具备本插件需要的四个配置段。
+#: 判定配置对象是否具备本插件需要的三个配置段。
 #:
 #: 刻意不用 ``isinstance(config, TelemetryExporterConfig)``：框架的
 #: ``config_api.load_config`` 命中缓存即直接返回旧实例且**不校验类身份**
@@ -24,7 +24,7 @@ logger = get_logger("telemetry_exporter")
 #: ``sys.modules`` 中的插件模块（``plugin_manager.py:376``），使下次导入
 #: 产生全新的类对象。reload 后 isinstance 必然失败，配置会被静默回落成
 #: 默认值（外发 URL、auth、前缀等定制项全部丢失）。
-_REQUIRED_SECTIONS = ("collector", "http_server", "exporter")
+_REQUIRED_SECTIONS = ("collector", "http_server", "delivery")
 
 
 def _looks_like_config(config: object) -> bool:
@@ -34,7 +34,7 @@ def _looks_like_config(config: object) -> bool:
         config: 插件拿到的配置对象
 
     Returns:
-        四个配置段是否齐备
+        三个配置段是否齐备
     """
 
     return all(hasattr(config, name) for name in _REQUIRED_SECTIONS)
@@ -77,6 +77,9 @@ class TelemetryExporterPlugin(BasePlugin):
         故本插件自行保证幂等挂载：已在挂载表中则跳过，冷启动与 reload 通用。
         """
 
+        from .lifecycle import recover_pending
+
+        await recover_pending()
         config = self.config
         # 不依赖 isinstance 判型：热重载时框架的 config 缓存
         # （config_manager.load_config 命中即返回）不会校验类身份，
@@ -98,8 +101,8 @@ class TelemetryExporterPlugin(BasePlugin):
         logger.info(
             f"遥测插件就绪 http_prefix={hub.http_prefix} "
             f"collect_interval={hub.scheduler.interval}s "
-            f"delivery_mode={'reliable_v2' if hub.v2_mode else 'legacy'} "
-            f"exporter_active={hub.exporter.active and not hub.v2_mode}"
+            "delivery_mode=reliable_v2 "
+            f"delivery_enabled={hub.delivery_status().get('running', False)}"
         )
 
     async def _remount_routers(self) -> None:
@@ -158,17 +161,25 @@ class TelemetryExporterPlugin(BasePlugin):
         # 先卸载路由：必须在 reset() 之前完成，否则 unmount 内部回查
         # get_route_path() 会拿到已被清空的全局 Hub 而退化成默认前缀。
         await self._unmount_routers()
+        hub = get_hub() if is_configured() else None
+        stopped = hub is None
         try:
-            if is_configured():
-                await get_hub().stop()
+            if hub is not None:
+                await hub.stop()
+                stopped = True
         except Exception as exc:
             # 框架会吞掉卸载钩子的异常并继续卸载，因此这里必须自行兜住并记日志，
             # 否则"停止后台任务失败"会完全不可见。
             logger.error(f"停止遥测后台任务失败（继续卸载）: {type(exc).__name__}: {exc}")
         finally:
-            # 即使 stop() 抛错也必须清全局：框架会继续卸载并 purge sys.modules，
-            # 残留的半停机 Hub 会继续采集与外发。
-            reset()
+            if stopped:
+                reset()
+            elif hub is not None:
+                # 框架仍会 purge；宿主托管任务强持有旧 Hub/receipt/owner lock。
+                # 全局仅供同代重试，reload 从宿主公开 metadata 发现恢复责任。
+                from .lifecycle import retain_cleanup
+
+                retain_cleanup(hub)
             # 清掉配置缓存：热重载时框架不会清，若留着旧实例，
             # 下次 load 会命中缓存拿回**旧类**的实例，字段探测虽仍可用，
             # 但拿到的是卸载前的旧配置快照。

@@ -1,7 +1,7 @@
 """遥测查询命令。
 
 ``/telemetry`` 在聊天里直接查看遥测状态，用于联调与排查。
-命令只读，不修改任何状态。
+查询与采集不修改源数据；``retry-delivery`` 仅允许重试当前已加载的凭据。
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import json
 from src.app.plugin_system.base import BaseCommand, cmd_route
 from src.app.plugin_system.types import PermissionLevel
 
-from .exporter import _json_safe
 from .hub import get_hub, is_configured
+from .serialization import json_safe
 
 
 def _dump(payload: object) -> str:
@@ -25,10 +25,8 @@ def _dump(payload: object) -> str:
         缩进后的 JSON 字符串
     """
 
-    # 与 exporter 的隐私立场保持一致：不可序列化对象退化为固定占位符，
-    # 而非 str()——后者会把带路径的自定义对象直接打进**聊天消息**，
-    # 进而随对话上下文发送给 LLM 供应商。
-    return json.dumps(_json_safe(payload), ensure_ascii=False, indent=2)
+    # Avoid leaking local paths or arbitrary object representations into chat.
+    return json.dumps(json_safe(payload), ensure_ascii=False, indent=2, allow_nan=False)
 
 
 class TelemetryCommand(BaseCommand):
@@ -54,7 +52,6 @@ class TelemetryCommand(BaseCommand):
                 "interval": hub.scheduler.interval,
             },
             "registry": hub.registry.stats(),
-            "exporter": hub.exporter.status(),
             "delivery": hub.delivery_status(),
             "http_prefix": hub.http_prefix,
         }
@@ -105,23 +102,14 @@ class TelemetryCommand(BaseCommand):
 
         return True, f"【不合规引用清单】\n{_dump(manifest_report())}"
 
-    @cmd_route("reset-exporter")
-    async def handle_reset_exporter(self) -> tuple[bool, str]:
-        """清除外发熔断与退避状态。
-
-        外发连续失败达到 ``max_consecutive_failures`` 后会熔断暂停且不会自动恢复，
-        修复端点后可用本命令立即恢复，无需重启 Bot。
-        """
+    @cmd_route("retry-delivery")
+    async def handle_retry_delivery(self) -> tuple[bool, str]:
+        """允许可靠投递重试当前已加载凭据；不清除 fencing 或 HELD 状态。"""
 
         if not is_configured():
             return False, "遥测插件配置未加载成功，请检查 config/plugins/telemetry_exporter/config.toml"
 
         hub = get_hub()
-        if hub.v2_mode:
-            resumed = hub.resume_v2_credentials()
-            note = "已允许重试当前凭据" if resumed else "未恢复；fenced/未启动需人工处理"
-            return resumed, f"{note}\n{_dump(hub.delivery_status())}"
-        was_paused = hub.exporter.paused
-        hub.exporter.reset()
-        note = "（此前处于熔断状态，已恢复外发）" if was_paused else "（此前未熔断）"
-        return True, f"外发器状态已重置{note}\n{_dump(hub.exporter.status())}"
+        resumed = hub.resume_v2_credentials()
+        note = "已允许重试当前凭据" if resumed else "未恢复；fenced/未启动需人工处理"
+        return resumed, f"{note}\n{_dump(hub.delivery_status())}"

@@ -28,18 +28,6 @@ NON_SCHEDULING_COMPLIANCE_NOTE = (
     "属于不合规引用，等待框架提供受治理的调度出口。"
 )
 
-#: 关于在途采集任务（single-flight）的合规性说明。
-NON_INFLIGHT_COMPLIANCE_NOTE = (
-    "plugins/telemetry_exporter/hub.py 使用 asyncio.ensure_future() 创建 single-flight "
-    "在途采集任务。这与 task_manager 的用法不同：task_manager.create_task() 只接受"
-    "协程，无法接管已创建的 Future，而 single-flight 需要一个可被多个调用方 "
-    "await 共享的 Future 对象（协程无法被多方 await）。因此这里使用了裸 "
-    "ensure_future，属于不合规引用。插件已通过 _inflight_tasks 登记在途任务，"
-    "确保卸载时可被取消；但它未纳入框架的 task_manager，关停时框架不会等待它。"
-    "待框架提供受治理的一次性任务出口后即可移除。"
-)
-
-
 class SnapshotRegistry:
     """保存最近快照与有限历史。"""
 

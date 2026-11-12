@@ -24,6 +24,7 @@ from typing import Any, BinaryIO
 from .v2_codec import (
     MAX_BATCH_BYTES,
     PROTOCOL,
+    ProtocolError,
     WINDOW_SECONDS,
     aggregate_records,
     canonical_bytes,
@@ -35,7 +36,7 @@ from .v2_codec import (
 _WINDOW_MS = WINDOW_SECONDS * 1000
 _MAX_INTEGER = 2**53 - 1
 _BUSY_TIMEOUT_MS = 2000
-_METADATA_BYTES = 4096
+_METADATA_BYTES = 4096  # Includes a reserved, at most 1 KiB source checkpoint.
 _RECORD_BYTES = 192
 _OPEN_WINDOW_BYTES = 4096  # Reserve the envelope before accepting its records.
 _SEALED_WINDOW_BYTES = 192
@@ -75,6 +76,10 @@ class SourceResetRequired(SpoolStateError):
 
 class ClockRegressionError(SpoolStateError):
     """A whole-window wall-clock regression requires operator attention."""
+
+
+class _PrefixFits(Exception):
+    """Roll back a successful capacity probe before committing the chosen prefix."""
 
 
 def _integer(value: Any, name: str, minimum: int = 0) -> int:
@@ -132,7 +137,7 @@ class _ProcessLock:
         """Release the lock and descriptor, including repeated cleanup calls."""
         if self._file is None:
             return
-        handle, self._file = self._file, None
+        handle = self._file
         try:
             handle.seek(0)
             if os.name == "nt":
@@ -145,6 +150,7 @@ class _ProcessLock:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+            self._file = None
 
 
 class DurableSpool:
@@ -232,7 +238,7 @@ class DurableSpool:
                 stream_id TEXT NOT NULL, source_epoch TEXT NOT NULL,
                 owner_token TEXT NOT NULL, anchor INTEGER,
                 next_seq INTEGER NOT NULL DEFAULT 0,
-                source_cursor INTEGER, baseline_cursor INTEGER,
+                source_cursor INTEGER, baseline_cursor INTEGER, source_proof BLOB,
                 source_reset_required INTEGER NOT NULL DEFAULT 0
                     CHECK(source_reset_required IN (0,1)),
                 last_observed_at_ms INTEGER, last_clock_ms INTEGER,
@@ -286,12 +292,12 @@ class DurableSpool:
                         f"BEGIN UPDATE state SET logical_bytes=logical_bytes+({delta}) "
                         "WHERE singleton=1; END"
                     )
-            self._db.execute("PRAGMA user_version=3")
+            self._db.execute("PRAGMA user_version=4")
 
     def _validate_database(self) -> None:
-        """Validate existing data and atomically add the v3 reset latch to v2 spools."""
+        """Migrate v2/v3 metadata only; never rewrite frozen batches or identities."""
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (2, 3):
+        if version not in (2, 3, 4):
             raise SpoolStateError("unsupported_spool_schema")
         if self._db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise SpoolStateError("spool_integrity_failed")
@@ -330,6 +336,16 @@ class DurableSpool:
             state = self._state()
         if state["source_reset_required"] not in (0, 1):
             raise SpoolStateError("invalid_source_reset_state")
+        if version < 4:
+            self._preflight(reserve=True)
+            with self._transaction():
+                self._db.execute("ALTER TABLE state ADD COLUMN source_proof BLOB")
+                self._db.execute("PRAGMA user_version=4")
+            state = self._state()
+        if state["source_proof"] is not None:
+            if len(state["source_proof"]) > 1024:
+                raise SpoolStateError("source_proof_too_large")
+            self._encode_source_proof(json.loads(state["source_proof"]), state["source_cursor"])
 
     def _recover(self) -> None:
         """Restore unconfirmed sends and mark open coverage as interrupted."""
@@ -485,6 +501,7 @@ class DurableSpool:
                 "source_epoch": row["source_epoch"], "owner_token": row["owner_token"],
                 "anchor": row["anchor"], "window_seconds": WINDOW_SECONDS,
                 "next_seq": row["next_seq"], "source_cursor": row["source_cursor"],
+                "source_proof": None if row["source_proof"] is None else json.loads(row["source_proof"]),
                 "ready": row["source_cursor"] is not None and not row["source_reset_required"],
                 "source_reset_required": bool(row["source_reset_required"]),
             }
@@ -531,10 +548,99 @@ class DurableSpool:
                 )
                 self._check_capacity(reserve=True)
 
+    @staticmethod
+    def _encode_source_proof(proof: dict[str, Any] | None, cursor: int) -> bytes | None:
+        """Bound and validate the checkpoint stored atomically with this cursor."""
+        if proof is None:
+            return None
+        if (
+            not isinstance(proof, dict) or set(proof) != {"cursor", "fingerprint"}
+            or type(proof["cursor"]) is not int or proof["cursor"] != cursor
+            or not 0 <= proof["cursor"] <= _MAX_INTEGER
+            or (proof["fingerprint"] is not None and (
+                not isinstance(proof["fingerprint"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", proof["fingerprint"]) is None
+            ))
+        ):
+            raise ValueError("source_proof")
+        encoded = canonical_bytes(proof)
+        if len(encoded) > 1024:
+            raise ValueError("source_proof")
+        return encoded
+
     def observe(
         self, records: list[dict[str, Any]], cursor: int, *, observed_at_ms: int,
         snapshot_metrics: dict[str, Any] | None = None,
         coverage_reasons: list[str] | None = None,
+        source_proof: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically commit the complete observation and its optional source proof."""
+        self._observe(records, cursor, observed_at_ms=observed_at_ms,
+                      snapshot_metrics=snapshot_metrics, coverage_reasons=coverage_reasons,
+                      source_proof=source_proof)
+
+    def observe_prefix(
+        self, records: list[dict[str, Any]], cursor: int, *, observed_at_ms: int,
+        snapshot_metrics: dict[str, Any] | None = None,
+        coverage_reasons: list[str] | None = None,
+        source_proof: dict[str, Any] | None = None,
+    ) -> int:
+        """Commit the largest fitting ordered prefix, leaving every suffix ID unread.
+
+        Probes run under the sole owner lock and always roll back. At most
+        logarithmically many probes are needed; the selected prefix commits once.
+        A single unfit record is an explicit capacity failure, never a skipped ID.
+        """
+        from .v2_source import proof_for_record
+
+        self._encode_source_proof(source_proof, cursor)
+        if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+            raise ValueError("records")
+        ids = [_integer(row.get("source_record_id"), "source_record_id", 1) for row in records]
+        if ids != sorted(set(ids)):
+            raise SpoolStateError("source_prefix_order")
+
+        def accept(count: int, *, probe: bool = False) -> None:
+            """Use the actual accepted cursor/proof, never the page's unaccepted tail."""
+            entire = count == len(records)
+            accepted_cursor = cursor if entire else ids[count - 1]
+            proof = source_proof if entire else proof_for_record(records[count - 1])
+            try:
+                self._observe(records[:count], accepted_cursor, observed_at_ms=observed_at_ms,
+                              snapshot_metrics=snapshot_metrics, coverage_reasons=coverage_reasons,
+                              source_proof=proof, probe=probe, sealing_headroom=True)
+            except ProtocolError as exc:
+                if str(exc) != "batch exceeds negotiated maximum":
+                    raise
+                raise SpoolCapacityError("spool_batch_capacity") from exc
+
+        with self._mutex:
+            try:
+                accept(len(records))
+                return len(records)
+            except SpoolCapacityError:
+                if len(records) <= 1:
+                    raise
+            low, high = 0, len(records) - 1
+            while low < high:
+                middle = (low + high + 1) // 2
+                try:
+                    accept(middle, probe=True)
+                except _PrefixFits:
+                    low = middle
+                except SpoolCapacityError:
+                    high = middle - 1
+            if low == 0:
+                raise SpoolCapacityError("spool_record_capacity")
+            accept(low)
+            return low
+
+    def _observe(
+        self, records: list[dict[str, Any]], cursor: int, *, observed_at_ms: int,
+        snapshot_metrics: dict[str, Any] | None = None,
+        coverage_reasons: list[str] | None = None,
+        source_proof: dict[str, Any] | None = None,
+        probe: bool = False, sealing_headroom: bool = False,
     ) -> None:
         """Atomically accept ready source records, aggregate and source high-water.
 
@@ -546,6 +652,7 @@ class DurableSpool:
         _integer(observed_at_ms, "observed_at_ms")
         if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
             raise ValueError("records")
+        proof_blob = self._encode_source_proof(source_proof, cursor)
         reasons = _reasons(coverage_reasons)
         snapshot_blob = None if snapshot_metrics is None else canonical_bytes(snapshot_metrics)
         estimate = 4 * len(canonical_bytes(records)) + len(snapshot_blob or b"") + _WRITE_MARGIN
@@ -613,10 +720,17 @@ class DurableSpool:
                 )
                 validate_content(content)
                 self._db.execute(
-                    """UPDATE state SET source_cursor=?,last_observed_at_ms=?,last_clock_ms=?
-                       WHERE singleton=1""", (cursor, effective_ms, effective_ms),
+                    """UPDATE state SET source_cursor=?,source_proof=?,last_observed_at_ms=?,last_clock_ms=?
+                       WHERE singleton=1""", (cursor, proof_blob, effective_ms, effective_ms),
                 )
                 self._check_capacity()
+                if sealing_headroom and (
+                    self._state()["logical_bytes"] + _WRITE_MARGIN > self.max_bytes - self.reserve_bytes
+                ):
+                    self._capacity_blocked = True
+                    raise SpoolCapacityError("spool_sealing_headroom")
+                if probe:
+                    raise _PrefixFits
 
     def mark_unavailable(self, now_ms: int, reason: str = "source_unavailable") -> None:
         """Persist a failed source observation without advancing its cursor."""
@@ -778,72 +892,105 @@ class DurableSpool:
             row = self._db.execute("SELECT * FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
             return None if row is None else self._read_batch(row, self._state())
 
-    def get_due(self, now_ms: int) -> dict[str, Any] | None:
-        """Claim one send, with once-per-window fresh priority then oldest fairness.
+    def get_due(self, now_ms: int, *, lane: str | None = None) -> dict[str, Any] | None:
+        """Atomically claim at most one batch per first-send/retry lane.
 
-        Attempts count claims, including interrupted claims, not successful HTTP
-        calls. Only one batch may be in flight. Finish a claim using
-        ``record_attempt`` or ``acknowledge`` before asking for another.
+        Pending attempts=0 belongs to first_send; attempts>0 belongs to retry.
+        Claims increment attempts, so their inflight forms are respectively
+        attempts=1 and attempts>1. Recovery already returns interrupted claims
+        to pending, preserving attempts and therefore routing them to retry.
+        The no-lane compatibility call retains global single-inflight scheduling.
         """
         _integer(now_ms, "now_ms")
+        if lane not in (None, "first_send", "retry"):
+            raise ValueError("upload_lane")
         with self._mutex:
             state = self._ready()
-            if self._db.execute("SELECT 1 FROM batches WHERE status='inflight' LIMIT 1").fetchone():
+            inflight_filter = {
+                None: "", "first_send": " AND attempts=1", "retry": " AND attempts>1",
+            }[lane]
+            if self._db.execute(
+                "SELECT 1 FROM batches WHERE status='inflight'" + inflight_filter + " LIMIT 1",
+            ).fetchone():
                 return None
             self._preflight(reserve=True)
             with self._transaction():
-                row = None
-                dispatch_window = now_ms // _WINDOW_MS
-                if state["last_new_dispatch_window"] != dispatch_window:
-                    row = self._db.execute(
-                        """SELECT * FROM batches WHERE status='pending' AND attempts=0
-                           AND next_retry_at_ms<=? ORDER BY seq DESC LIMIT 1""", (now_ms,),
-                    ).fetchone()
-                if row is None:
-                    row = self._db.execute(
-                        """SELECT * FROM batches WHERE status='pending' AND next_retry_at_ms<=?
-                           ORDER BY seq LIMIT 1""", (now_ms,),
-                    ).fetchone()
+                row = self._select_due(now_ms, lane, state)
                 if row is None:
                     return None
                 if row["attempts"] == 0:
                     self._db.execute(
                         "UPDATE state SET last_new_dispatch_window=? WHERE singleton=1",
-                        (dispatch_window,),
+                        (now_ms // _WINDOW_MS,),
                     )
                 self._db.execute(
                     """UPDATE batches SET status='inflight',attempts=attempts+1,
                        first_attempt_at_ms=COALESCE(first_attempt_at_ms,?),last_attempt_at_ms=?
-                       WHERE seq=?""", (now_ms, now_ms, row["seq"]),
+                       WHERE seq=? AND status='pending'""", (now_ms, now_ms, row["seq"]),
                 )
                 claimed = self._db.execute("SELECT * FROM batches WHERE seq=?", (row["seq"],)).fetchone()
                 return self._read_batch(claimed, state)
 
+    def _select_due(self, now_ms: int, lane: str | None, state: sqlite3.Row) -> sqlite3.Row | None:
+        """Choose within a lane, preserving the legacy one-step scheduler when omitted."""
+        if lane == "retry":
+            return self._db.execute(
+                """SELECT * FROM batches WHERE status='pending' AND attempts>0
+                   AND next_retry_at_ms<=? ORDER BY seq LIMIT 1""", (now_ms,),
+            ).fetchone()
+        if state["last_new_dispatch_window"] != now_ms // _WINDOW_MS:
+            row = self._db.execute(
+                """SELECT * FROM batches WHERE status='pending' AND attempts=0
+                   AND next_retry_at_ms<=? ORDER BY seq DESC LIMIT 1""", (now_ms,),
+            ).fetchone()
+            if row is not None:
+                return row
+        first_filter = " AND attempts=0" if lane == "first_send" else ""
+        return self._db.execute(
+            "SELECT * FROM batches WHERE status='pending' AND next_retry_at_ms<=?"
+            + first_filter + " ORDER BY seq LIMIT 1", (now_ms,),
+        ).fetchone()
+
     def record_attempt(
         self, batch_id: str, *, now_ms: int, next_retry_at_ms: int,
-        error_code: str | None, held: bool = False,
+        error_code: str | None, held: bool = False, expected_attempt: int | None = None,
     ) -> None:
-        """Finish a claimed attempt without changing any frozen content bytes."""
+        """CAS one claim; old or already settled attempts are harmless no-ops.
+
+        Runtime always supplies the claim generation. The legacy synchronous
+        entrypoint may omit it, but can only finish the current inflight claim.
+        """
         _integer(now_ms, "now_ms")
         _integer(next_retry_at_ms, "next_retry_at_ms")
         if error_code is not None:
             _reasons([error_code])
         if type(held) is not bool:
             raise ValueError("held")
+        if expected_attempt is not None:
+            _integer(expected_attempt, "expected_attempt", 1)
         with self._mutex:
+            row = self._db.execute(
+                "SELECT status,attempts FROM batches WHERE batch_id=?", (batch_id,),
+            ).fetchone()
+            if row is None:
+                raise SpoolStateError("batch_not_found")
+            if expected_attempt is not None and expected_attempt > row["attempts"]:
+                raise SpoolStateError("attempt_not_claimed")
+            if expected_attempt is None and row["status"] == "held" and not held:
+                raise SpoolStateError("held_requires_manual_review")
+            if (
+                row["status"] != "inflight"
+                or (expected_attempt is not None and expected_attempt != row["attempts"])
+            ):
+                return
             self._preflight(reserve=True)
             with self._transaction():
-                row = self._db.execute("SELECT status FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
-                if row is None:
-                    raise SpoolStateError("batch_not_found")
-                if row["status"] == "acked":
-                    return
-                if row["status"] == "held" and not held:
-                    raise SpoolStateError("held_requires_manual_review")
                 self._db.execute(
-                    """UPDATE batches SET status=?,next_retry_at_ms=?,error_code=?,
-                       last_attempt_at_ms=? WHERE batch_id=?""",
-                    ("held" if held else "pending", next_retry_at_ms, error_code, now_ms, batch_id),
+                    """UPDATE batches SET status=?,next_retry_at_ms=MAX(next_retry_at_ms,?),
+                       error_code=?,last_attempt_at_ms=MAX(last_attempt_at_ms,?)
+                       WHERE batch_id=? AND status='inflight' AND attempts=?""",
+                    ("held" if held else "pending", next_retry_at_ms, error_code, now_ms,
+                     batch_id, row["attempts"]),
                 )
 
     @staticmethod
@@ -922,7 +1069,11 @@ class DurableSpool:
             counts = self._db.execute(
                 """SELECT COUNT(*) AS count,COALESCE(SUM(content_size),0) AS bytes,
                    MIN(created_at_ms) AS oldest,
-                   SUM(status='held') AS held,SUM(status='inflight') AS inflight
+                   SUM(status='held') AS held,SUM(status='inflight') AS inflight,
+                   SUM(status='pending' AND attempts=0) AS first_send_pending,
+                   SUM(status='pending' AND attempts>0) AS retry_pending,
+                   SUM(status='inflight' AND attempts=1) AS first_send_inflight,
+                   SUM(status='inflight' AND attempts>1) AS retry_inflight
                    FROM batches WHERE status!='acked'"""
             ).fetchone()
             last = state["last_observed_at_ms"]
@@ -930,10 +1081,19 @@ class DurableSpool:
             return {
                 "ready": state["source_cursor"] is not None and not state["source_reset_required"],
                 "source_reset_required": bool(state["source_reset_required"]),
+                "source_continuity": "checkpoint_available" if (
+                    state["source_proof"] is not None
+                    and json.loads(state["source_proof"])["fingerprint"] is not None
+                ) else "unknown",
+                "source_generation_guaranteed": False,
                 "window_seconds": WINDOW_SECONDS, "next_seq": state["next_seq"],
                 "outbox_batches": counts["count"], "outbox_bytes": counts["bytes"],
                 "oldest_unacked_at_ms": counts["oldest"],
                 "held_batches": counts["held"] or 0, "inflight_batches": counts["inflight"] or 0,
+                "first_send_pending_batches": counts["first_send_pending"] or 0,
+                "retry_pending_batches": counts["retry_pending"] or 0,
+                "first_send_inflight_batches": counts["first_send_inflight"] or 0,
+                "retry_inflight_batches": counts["retry_inflight"] or 0,
                 "last_observed_window_end": last_end,
                 "applied_through_seq": state["applied_through_seq"],
                 "logical_bytes": state["logical_bytes"], "physical_bytes": self._physical_bytes(),
@@ -949,13 +1109,12 @@ class DurableSpool:
         with self._mutex:
             if self._closed:
                 return
+            # Do not release exclusive ownership while SQLite may still be open.
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+            self._owner.close()
             self._closed = True
-            try:
-                if self._connection is not None:
-                    self._connection.close()
-                    self._connection = None
-            finally:
-                self._owner.close()
 
     def __enter__(self) -> DurableSpool:
         """Permit context-managed ownership without opening a second connection."""

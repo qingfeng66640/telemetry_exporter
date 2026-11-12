@@ -22,6 +22,7 @@ SMALL_BYTES = 1024 * 1024
 PART_BYTES = 256 * 1024
 MAX_BATCH_BYTES = 64 * 1024 * 1024
 MAX_PARTS = 256
+DATA_CONNECTIONS = 2  # One request budget for each independently bounded upload lane.
 _HEADER = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _RESERVED_HEADERS = {
     "host", "content-length", "content-type", "transfer-encoding", "connection",
@@ -153,12 +154,13 @@ def check_http(response: httpx.Response, now: float) -> None:
 
 
 class V2Transport:
-    """One data connection budget and one boot writer; no implicit retry or v1 fallback."""
+    """Two data connections and one boot writer; no implicit retry or v1 fallback."""
 
     def __init__(
         self, server_url: str, *, auth_header_name: str = "X-Api-Key",
         auth_token: str = "", writer_id: str | None = None,
         timeout_seconds: float = 10, client: httpx.AsyncClient | None = None,
+        auxiliary_client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         """Configure only; constructing the transport never opens a database."""
@@ -169,7 +171,12 @@ class V2Transport:
         self._timeout = min(10.0, max(0.01, timeout_seconds))
         self._clock = clock
         self._client = client
-        self._semaphore = asyncio.Semaphore(1)
+        self._auxiliary_client = auxiliary_client
+        self._auxiliary_semaphore = asyncio.Semaphore(1)
+        self._capabilities: dict[str, Any] | None = None
+        self._capabilities_at = 0.0
+        self._capabilities_lock = asyncio.Lock()
+        self._semaphore = asyncio.Semaphore(DATA_CONNECTIONS)
         self._identity: dict[str, Any] | None = None
         self._term: int | None = None
         self._limits: dict[str, int] = {}
@@ -205,7 +212,7 @@ class V2Transport:
     def note_error(self, error: DeliveryError) -> None:
         """Share credential/fencing pauses between independent HTTP channels."""
         self.last_error = error.code
-        if error.auth or error.fenced:
+        if error.fenced or (error.auth and self.pause_reason != "server_fenced"):
             self.pause_reason = error.code
 
     def resume_credentials(self) -> bool:
@@ -224,23 +231,34 @@ class V2Transport:
 
     async def _request(
         self, method: str, path: str, *, body: bytes, registration: bool = False,
-        binary: bool = False,
+        binary: bool = False, auxiliary: bool = False,
     ) -> dict[str, Any]:
         """Apply a total deadline including semaphore, headers, connect and body reads."""
         try:
             async with asyncio.timeout(self._timeout):
-                async with self._semaphore:
-                    if self._client is None:
-                        self._client = httpx.AsyncClient(
+                async with self._auxiliary_semaphore if auxiliary else self._semaphore:
+                    if auxiliary and self.pause_reason:
+                        self.writer_headers()  # 只触发共享暂停，不绕过fencing。
+                    client = self._auxiliary_client if auxiliary else self._client
+                    if client is None:
+                        connections = 1 if auxiliary else DATA_CONNECTIONS
+                        client = httpx.AsyncClient(
                             timeout=self._timeout, follow_redirects=False, trust_env=False,
-                            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+                            limits=httpx.Limits(
+                                max_connections=connections,
+                                max_keepalive_connections=connections,
+                            ),
                         )
+                        if auxiliary:
+                            self._auxiliary_client = client
+                        else:
+                            self._client = client
                     headers = (
                         auth_headers(self._auth_name, self._auth_token)
                         if registration else self.writer_headers()
                     )
                     headers["Content-Type"] = "application/octet-stream" if binary else "application/json"
-                    async with self._client.stream(
+                    async with client.stream(
                         method, self.base_url + path, headers=headers, content=body,
                         follow_redirects=False,
                     ) as response:
@@ -266,6 +284,61 @@ class V2Transport:
             raise DeliveryError("request_timeout") from None
         except (httpx.HTTPError, OSError, ValueError):
             raise DeliveryError("network_error") from None
+
+    async def capabilities(self, *, refresh: bool = False) -> dict[str, Any]:
+        """有界缓存接收端扩展能力；不支持时不猜测或降级新载荷。"""
+        if self.pause_reason:
+            self.writer_headers()
+        async with self._capabilities_lock:
+            if (not refresh and self._capabilities is not None
+                    and 0 <= self._clock() - self._capabilities_at < 60):
+                return dict(self._capabilities)
+            reply = await self._request(
+                "GET", "/ingest/v2/capabilities", body=b"",
+                registration=True, auxiliary=True,
+            )
+            if reply.get("protocol") != PROTOCOL:
+                raise DeliveryError("capabilities_invalid")
+            self._capabilities = dict(reply)
+            self._capabilities_at = self._clock()
+            return dict(reply)
+
+    async def send_observation(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        """独立非计费通道；只接受身份/摘要精确匹配的持久回执。"""
+        capability = (await self.capabilities()).get("observations")
+        record = envelope.get("observation")
+        if (
+            not isinstance(capability, dict) or capability.get("enabled") is not True
+            or capability.get("billing") is not False
+            or not isinstance(capability.get("kinds"), list)
+            or not valid_int(capability.get("max_request_bytes"), 1)
+        ):
+            raise DeliveryError("observations_unsupported", retry_after_seconds=60)
+        if (
+            set(envelope) != {"protocol", "observation", "payload_sha256"}
+            or envelope["protocol"] != PROTOCOL or not isinstance(record, dict)
+            or record.get("kind") not in capability["kinds"]
+            or not isinstance(record.get("observation_id"), str)
+            or hashlib.sha256(canonical_bytes(record)).hexdigest() != envelope["payload_sha256"]
+        ):
+            raise DeliveryError("local_observation_invalid", held=True)
+        raw = canonical_bytes(envelope)
+        if len(raw) > min(SMALL_BYTES, capability["max_request_bytes"]):
+            raise DeliveryError("observation_too_large", held=True)
+        reply = await self._request(
+            "POST", "/ingest/v2/observations", body=raw,
+            registration=True, auxiliary=True,
+        )
+        if (
+            set(reply) != {"protocol", "observation_id", "payload_sha256", "status", "billing"}
+            or reply.get("protocol") != PROTOCOL
+            or reply.get("observation_id") != record["observation_id"]
+            or reply.get("payload_sha256") != envelope["payload_sha256"]
+            or reply.get("status") not in ("stored", "already_stored")
+            or reply.get("billing") is not False
+        ):
+            raise DeliveryError("observation_receipt_invalid")
+        return reply
 
     async def register(self, identity: dict[str, Any]) -> dict[str, Any]:
         """Retry registration with the same owner/writer, never manufacture a new writer."""
@@ -335,6 +408,21 @@ class V2Transport:
             raise DeliveryError("local_batch_invalid", held=True)
         if len(raw) > min(MAX_BATCH_BYTES, self._limits.get("max_content_bytes", MAX_BATCH_BYTES)):
             raise DeliveryError("batch_too_large", held=True)
+        # 仅为新长身份协商能力；发送仍使用原始冻结bytes，不重编码。
+        try:
+            records = parse_json(raw)["payload"]["request_records"]
+            extended = max((len(record.get(field) or "") for record in records
+                            for field in ("model_id", "model_name")), default=0)
+            needs_extension = any(
+                len(record.get("model_id") or "") > 1024
+                or len(record.get("model_name") or "") > 256 for record in records
+            )
+        except (KeyError, TypeError, ValueError):
+            raise DeliveryError("local_batch_invalid", held=True) from None
+        if needs_extension:
+            maximum = (await self.capabilities()).get("model_identity_max_chars")
+            if not valid_int(maximum, 1) or maximum < extended:
+                raise DeliveryError("receiver_identity_capability_required", retry_after_seconds=60)
         # The envelope wraps the exact stored bytes, avoiding parse/re-encode on retries.
         envelope = b'{"content":' + raw + b',"payload_sha256":' + canonical_bytes(batch["payload_sha256"]) + b'}'
         if len(envelope) <= min(SMALL_BYTES, self._limits.get("single_bytes", SMALL_BYTES)):
@@ -371,6 +459,15 @@ class V2Transport:
 
     async def close(self) -> None:
         """Release the data client after in-flight tasks have been cancelled and settled."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        error: Exception | None = None
+        for attribute in ("_client", "_auxiliary_client"):
+            client = getattr(self, attribute)
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception as exc:
+                    error = error or exc
+                else:
+                    setattr(self, attribute, None)
+        if error is not None:
+            raise error

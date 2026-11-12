@@ -10,7 +10,10 @@ import math
 import re
 from typing import Any
 
-from .v2_codec import MAX_INTEGER, MAX_STRING_LENGTH, ProtocolError, decimal_text, validate_record
+from .v2_codec import (
+    MAX_INTEGER, MAX_STRING_LENGTH, ProtocolError, canonical_bytes, decimal_text,
+    sha256_bytes, validate_record,
+)
 
 PAGE_SIZE = 1000
 _COLUMNS = (
@@ -37,6 +40,17 @@ class SourcePage:
     next_cursor: int
     complete: bool
     gap: bool
+    source_proof: dict[str, Any] | None = None
+
+
+def proof_for_record(record: dict[str, Any]) -> dict[str, Any]:
+    """仅散列已规范化统计字段；观察时间变化不改变已采源锚点。"""
+    return {
+        "cursor": record["source_record_id"],
+        "fingerprint": sha256_bytes(canonical_bytes({
+            key: value for key, value in record.items() if key != "observed_at_ms"
+        })),
+    }
 
 
 def _get_collector() -> Any:
@@ -131,7 +145,25 @@ def record_from_source(
 
 
 class V2SourceReader:
-    """每次读取固定上界下的一页，不拥有任何会丢失的内存提交水位。"""
+    """单语句读取上界、锚点与页；锚点是风险检测，不冒充源generation。"""
+
+    def __init__(self) -> None:
+        """仅持有Spool交付的锚点；不打开或写入源数据库。"""
+        self._checkpoint: dict[str, Any] | None = None
+
+    def set_checkpoint(self, proof: dict[str, Any] | None) -> None:
+        """接受与持久游标一起提交的有界锚点，不凭本地文件名制造源身份。"""
+        if proof is not None:
+            if (
+                not isinstance(proof, dict) or set(proof) != {"cursor", "fingerprint"}
+                or type(proof["cursor"]) is not int or not 0 <= proof["cursor"] <= MAX_INTEGER
+                or (proof["fingerprint"] is not None and (
+                    not isinstance(proof["fingerprint"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", proof["fingerprint"])
+                ))
+            ):
+                raise ProtocolError("invalid source proof")
+        self._checkpoint = None if proof is None else dict(proof)
 
     async def current_cursor(self) -> int | None:
         """首次建立已存在记录基线；禁用返回None，绝不伪装空库0。"""
@@ -155,18 +187,38 @@ class V2SourceReader:
         collector = _get_collector()
         if collector is None or not collector.enabled:
             raise SourceUnavailable('statistics disabled')
-        upper_rows = await collector._db.execute_read(
-            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='llm_requests'),0) AS record_id"
+        # 单statement共享SQLite读视图，不更改核心连接/锁，也不持有源写事务。
+        view = await collector._db.execute_read(
+            f"""WITH boundary AS (
+                SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='llm_requests'),0) AS upper_id
+            ), selected AS (
+                SELECT {_COLUMNS} FROM llm_requests
+                WHERE id=? OR (id>? AND id<=(SELECT upper_id FROM boundary))
+                ORDER BY id LIMIT ?
+            )
+            SELECT boundary.upper_id AS _source_upper, selected.*
+            FROM boundary LEFT JOIN selected ON 1 ORDER BY selected.id
+            """, (cursor, cursor, limit + 1),
         )
-        upper = _count(upper_rows[0]['record_id'])
+        if not view:
+            raise SourceUnavailable('missing committed cursor')
+        upper = _count(view[0]['_source_upper'])
         if upper is None:
             raise SourceUnavailable('missing committed cursor')
         if upper < cursor:
             raise SourceResetError('statistics source cursor moved backwards')
-        rows = await collector._db.execute_read(
-            f'SELECT {_COLUMNS} FROM llm_requests WHERE id>? AND id<=? ORDER BY id LIMIT ?',
-            (cursor, upper, limit),
-        )
+        anchor = next((row for row in view if row.get('id') == cursor), None)
+        expected = self._checkpoint
+        if expected is not None and expected['cursor'] != cursor:
+            raise ProtocolError('source proof cursor mismatch')
+        if expected is not None and expected['fingerprint'] is not None:
+            if anchor is None:
+                # 无法区分清理与源替换，停止推进而非伪造新基线。
+                raise SourceUnavailable('source_anchor_unverifiable')
+            actual = proof_for_record(record_from_source(anchor, source_epoch, observed_at_ms))
+            if actual != expected:
+                raise SourceResetError('statistics source anchor changed')
+        rows = [row for row in view if row.get('id') is not None and row['id'] > cursor][:limit]
         next_cursor = cursor
         gap = False
         records = []
@@ -182,18 +234,32 @@ class V2SourceReader:
         if complete and next_cursor < upper:
             gap = True
             next_cursor = upper
-        return SourcePage(records, upper, next_cursor, complete, gap)
+        proof: dict[str, Any] = {'cursor': next_cursor, 'fingerprint': None}
+        if records and records[-1]['source_record_id'] == next_cursor:
+            proof = proof_for_record(records[-1])
+        elif anchor is not None and next_cursor == cursor:
+            proof = proof_for_record(record_from_source(anchor, source_epoch, observed_at_ms))
+        return SourcePage(records, upper, next_cursor, complete, gap, proof)
 
 
 def safe_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     """从既有采集快照提取受限状态；拒绝明细、模型URL和任意异常文本透传。"""
     # 与codec共享白名单常量，无未知key的通用兜底。
-    from .v2_codec import _SNAPSHOT_KEYS, _SNAPSHOT_SECTIONS
+    from .v2_codec import _SNAPSHOT_KEYS, _SNAPSHOT_LOG_LEVELS, _SNAPSHOT_SECTIONS
 
     def clean(value: Any, key: str, depth: int = 0) -> Any:
         """丢弃未知结构及不安全字符串；不可用标记不包含异常原文。"""
         if depth > 12:
             return None
+        if key == 'other_levels':
+            return value if type(value) is int and 0 <= value <= MAX_INTEGER else None
+        if key == 'by_level':
+            if not isinstance(value, dict):
+                return {}
+            return {
+                level: count if type(count) is int and 0 <= count <= MAX_INTEGER else None
+                for level, count in value.items() if level in _SNAPSHOT_LOG_LEVELS
+            }
         if isinstance(value, dict):
             return {child: clean(item, child, depth + 1) for child, item in value.items() if child in _SNAPSHOT_KEYS}
         if isinstance(value, list):
@@ -215,6 +281,21 @@ def safe_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         return None
 
     normalized = dict(snapshot)
+    logs = snapshot.get('logs')
+    if isinstance(logs, dict) and isinstance(logs.get('data'), dict):
+        data = logs['data']
+        levels = data.get('by_level')
+        if isinstance(levels, dict):
+            excluded = [count for level, count in levels.items() if level not in _SNAPSHOT_LOG_LEVELS]
+            if excluded:
+                # 协议外级别只保留数量；未知或溢出不补零，也不外传动态标签。
+                counts = [data.get('other_levels', 0), *excluded]
+                other = None
+                if all(type(count) is int and 0 <= count <= MAX_INTEGER for count in counts):
+                    total = sum(counts)
+                    if total <= MAX_INTEGER:
+                        other = total
+                normalized['logs'] = {**logs, 'data': {**data, 'other_levels': other}}
     runtime = snapshot.get('runtime')
     if isinstance(runtime, dict):
         # 现有compat公开形状是runtime.*键；v2明确规范化一层，非猜测字段。

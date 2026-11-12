@@ -14,6 +14,8 @@ SEMANTIC = 'committed_records_since_observation'
 WINDOW_SECONDS = 300
 MAX_INTEGER = 2**53 - 1
 MAX_STRING_LENGTH = 256
+# 模型身份独立于短标签；仍受整批编码预算限制，绝不截断身份。
+MAX_MODEL_IDENTITY_LENGTH = 65536
 MAX_BATCH_BYTES = 64 * 1024 * 1024
 MAX_PART_BYTES = 256 * 1024
 MAX_PARTS = 256
@@ -41,6 +43,7 @@ PAYLOAD_FIELDS = frozenset({
     'aggregate_rows', 'snapshot_metrics',
 })
 _SNAPSHOT_SECTIONS = frozenset({'runtime', 'streams', 'logs', 'plugins', 'events', 'instance', 'llm'})
+_SNAPSHOT_LOG_LEVELS = frozenset({'TRACE', 'DEBUG', 'INFO', 'SUCCESS', 'WARNING', 'ERROR', 'CRITICAL'})
 # 仅允许明确的统计结构键，禁止未知JSON文本藏在snapshot里。
 _SNAPSHOT_KEYS = frozenset({
     *_SNAPSHOT_SECTIONS, 'available', 'reason', 'data', 'stats', 'summary',
@@ -50,7 +53,8 @@ _SNAPSHOT_KEYS = frozenset({
     'total_process_cycles', 'max_concurrent_streams', 'total_loops', 'total_failures', 'uptime',
     'active_streams', 'handler_count', 'temporary_handler_count', 'event_type_count',
     'total_subscriptions', 'error', 'warning', 'critical', 'total', 'last_event_at',
-    'other_levels', 'bad_timestamps', 'semantic', 'scope', 'python_version',
+    'other_levels', 'bad_timestamps', 'counter_epoch', 'counter_started_at', 'by_level',
+    'semantic', 'scope', 'python_version',
     'platform', 'python_executable_name', 'window_hours', 'total_requests',
     'success_count', 'error_count', 'success_rate', 'total_prompt_tokens',
     'total_completion_tokens', 'total_tokens', 'total_cache_hit_tokens',
@@ -177,8 +181,8 @@ def validate_record(record: dict[str, Any], source_epoch: str) -> None:
     for name in (*TOKEN_FIELDS, 'latency_ms'):
         if record[name] is not None:
             _integer(record[name], name)
-    _string(record['model_id'], 'model_id', nullable=True, limit=1024)
-    _string(record['model_name'], 'model_name', nullable=True, limit=MAX_STRING_LENGTH)
+    _string(record['model_id'], 'model_id', nullable=True, limit=MAX_MODEL_IDENTITY_LENGTH)
+    _string(record['model_name'], 'model_name', nullable=True, limit=MAX_MODEL_IDENTITY_LENGTH)
     for name in ('provider_id', 'origin_plugin', 'origin_service', 'origin_component', 'error_type', 'currency'):
         _string(record[name], name, nullable=True)
     provider = record['provider_id']
@@ -243,7 +247,27 @@ def _validate_snapshot(value: Any, key: str = '', depth: int = 0) -> None:
     """快照只保留统计结构；新协议不允许任意对象藏敏感正文。"""
     if depth > 12:
         raise ProtocolError('snapshot nesting too deep')
+    if key == 'other_levels':
+        if value is not None:
+            _integer(value, 'other_levels')
+        return
+    if key == 'by_level':
+        if not isinstance(value, dict) or not set(value) <= _SNAPSHOT_LOG_LEVELS:
+            raise ProtocolError('invalid log level breakdown')
+        for count in value.values():
+            if count is not None:
+                _integer(count, 'log_level_count')
+        return
+    if key == 'counter_epoch':
+        _uuid(value, key)
+        return
+    if key == 'counter_started_at':
+        if not isinstance(value, str) or not _COST_RE.fullmatch(value):
+            raise ProtocolError('invalid log counter timestamp')
+        return
     if isinstance(value, dict):
+        if ('counter_epoch' in value) != ('counter_started_at' in value):
+            raise ProtocolError('incomplete log counter identity')
         for child, item in value.items():
             if child not in _SNAPSHOT_KEYS:
                 raise ProtocolError('unknown snapshot key')

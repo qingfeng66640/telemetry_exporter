@@ -1,13 +1,14 @@
 """遥测快照与 HTTP 外发配置。
 
 设计约束：
-- 不含任何密钥默认值；外发端点与鉴权信息留空表示「不外发」。
-- 采集窗口、限流、批次大小均可调，避免把运行时压垮。
+- 外发仅使用 reliable_v2，必须显式启用 delivery 并配置接收端。
+- 不迁移旧外发开关或凭据；未启用投递时仍可本地采集与查询。
+- v2 封批窗口固定为 300 秒，采集周期与持久队列容量可调。
 """
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 from src.app.plugin_system.base import BaseConfig, Field, SectionBase, config_section
 
@@ -57,7 +58,7 @@ class TelemetryExporterConfig(BaseConfig):
         #: 是否采集区间增量段（``llm_delta``）。
         #:
         #: 与滑动窗口的 ``llm.summary`` 不同，本段给出的是**自上次采集以来的真实增量**，
-        #: 窗口之间不重叠，接收端可安全跨报文求和得到「区间净消耗」。
+        #: 仅供本地快照与查询使用，不作为 v2 精确事实或历史回补来源。
         #:
         #: 关闭时该段标记为不可用，不影响其余采集。
         collect_llm_delta: bool = Field(
@@ -105,14 +106,14 @@ class TelemetryExporterConfig(BaseConfig):
 
     @config_section("delivery")
     class DeliverySection(SectionBase):
-        """显式可靠批次选项；不修改既有用户配置或默认外发开关。"""
+        """Reliable v2 batch delivery configuration."""
 
-        mode: Literal["legacy", "reliable_v2"] = Field(
-            default="legacy", description="legacy 与 reliable_v2 互斥，v2 不降级发送旧协议"
-        )
+        enabled: bool = Field(default=False, description="是否显式启用可靠 v2 投递（还需配置 server_url）")
         server_url: str = Field(
-            default="", description="v2 接收端 HTTPS origin 或反向代理前缀；HTTP 仅限 loopback"
+            default="", description="接收端 HTTPS origin 或反向代理前缀；HTTP 仅限 loopback"
         )
+        auth_header_name: str = Field(default="X-Api-Key", description="接收端单一鉴权请求头")
+        auth_token: str = Field(default="", description="接收端凭据（明文；不要提交到版本库）")
         spool_path: str = Field(
             default="data/telemetry_exporter/outbox.sqlite3", description="持久可靠队列路径"
         )
@@ -129,91 +130,21 @@ class TelemetryExporterConfig(BaseConfig):
         heartbeat_timeout_seconds: float = Field(default=5.0, ge=0.1, le=5.0, description="心跳 HTTP 总截止")
         source_page_size: int = Field(default=1000, ge=1, le=1000, description="每页读取并持久化的源记录数")
 
-    @config_section("exporter")
-    class ExporterSection(SectionBase):
-        """HTTP 外发配置。"""
+    @config_section("observations")
+    class ObservationsSection(SectionBase):
+        """独立非计费补充观测；新增持久留存必须显式启用。"""
 
-        enabled: bool = Field(default=False, description="是否启用 HTTP 外发")
-
-        #: 外发目标 URL。留空时即使 enabled=true 也不会发送任何数据。
-        endpoint: str = Field(default="", description="外发目标 URL（POST JSON）")
-
-        #: 鉴权请求头，键为 Header 名，值为 Token/密钥。留空则不发送鉴权头。
-        auth_headers: dict[str, str] = Field(
-            default={},
-            description="鉴权请求头映射，例如 Authorization",
+        enabled: bool = Field(default=False, description="显式启用LLM事件及已观察日志计数的本地持久留存")
+        store_path: str = Field(
+            default="data/telemetry_exporter/observations.sqlite3",
+            description="插件自有补充观测数据库，不得指向源统计库或事实Spool",
         )
-
-        #: 鉴权请求头名称。与 ``auth_token`` 配合使用，发送
-        #: ``<auth_header_name>: <auth_token>``。留空则不发该头。
-        #:
-        #: 与 ``auth_headers`` 的关系：两者都会被发送；同名时
-        #: ``auth_headers`` 的值优先（便于临时覆盖）。
-        auth_header_name: str = Field(
-            default="X-Api-Key",
-            description="鉴权请求头名称（配合 auth_token 使用）",
+        max_bytes: int = Field(
+            default=64 * 1024 * 1024, ge=1024 * 1024,
+            description="观测库容量预算；满时拒绝新观测并报告未接管，不删除未ACK数据",
         )
-
-        #: 鉴权令牌值。**明文存储**，不要提交到版本库。
-        #:
-        #: 留空表示不发送鉴权头——此时接收端必须也不校验，
-        #: 否则每次推送都会 401 并最终熔断。
-        auth_token: str = Field(
-            default="",
-            description="鉴权令牌（明文；留空则不发送鉴权头）",
-        )
-
-        interval_seconds: float = Field(
-            default=300.0,
-            ge=0.0,
-            le=86400.0,
-            description="外发周期（秒），0 表示不启用定时外发",
-        )
-
-        timeout_seconds: float = Field(
-            default=10.0,
-            ge=0.1,
-            le=300.0,
-            description="单次外发请求超时（秒）",
-        )
-
-        #: 外发失败后的退避倍数，避免端点故障时刷屏重试。
-        backoff_factor: float = Field(
-            default=2.0,
-            ge=1.0,
-            le=10.0,
-            description="连续失败后的退避倍数",
-        )
-
-        max_backoff_seconds: float = Field(
-            default=3600.0,
-            ge=1.0,
-            le=86400.0,
-            description="退避上限（秒）",
-        )
-
-        #: 外发失败达到该次数后暂停外发，等待人工或配置 reload 恢复。
-        max_consecutive_failures: int = Field(
-            default=5,
-            ge=1,
-            le=100,
-            description="连续失败多少次后熔断暂停外发",
-        )
-
-        #: 本实例标识，随每条外发报文的 ``source.instance_id`` 上报。
-        #:
-        #: 接收方需要它来区分多个 Bot 实例——否则无法知道某份快照来自哪台。
-        #: 留空则生成进程内随机值：**重启后会变**，跨重启的时序关联会断链。
-        #: 需要长期追踪请显式配置稳定值（实例编号、主机别名等，勿用真实主机名）。
-        instance_id: str = Field(
-            default="",
-            description="本实例标识（source.instance_id）；留空使用随机值，重启即变",
-        )
-
-        #: 展示用来源名，便于接收方界面识别来源。
-        agent_name: str = Field(
-            default="mofox-bot",
-            description="展示用来源名（source.agent）",
+        upload_interval_seconds: float = Field(
+            default=2.0, ge=0.1, le=3600, description="补充观测重试tick，远端仍需delivery显式启用",
         )
 
     # 各配置节必须在此显式声明为字段，否则 config_section 注册的段不会出现在实例上。
@@ -223,5 +154,7 @@ class TelemetryExporterConfig(BaseConfig):
     http_server: HttpServerSection = Field(
         default_factory=HttpServerSection, description="本地只读 HTTP 端点配置"
     )
-    exporter: ExporterSection = Field(default_factory=ExporterSection, description="HTTP 外发配置")
-    delivery: DeliverySection = Field(default_factory=DeliverySection, description="可靠批次外发配置")
+    delivery: DeliverySection = Field(default_factory=DeliverySection, description="遥测可靠投递配置")
+    observations: ObservationsSection = Field(
+        default_factory=ObservationsSection, description="独立非计费补充观测配置",
+    )

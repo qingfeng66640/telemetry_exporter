@@ -374,9 +374,9 @@ async def runtime_for(
 ) -> V2Runtime:
     """Start real WAL spool ownership but park periodic tasks for deterministic steps."""
     config = TelemetryExporterConfig()
-    config.exporter.enabled = True
-    config.exporter.auth_token = "fake-key"
-    config.delivery.mode = "reliable_v2"
+    config.delivery.enabled = True
+    config.delivery.auth_token = "fake-key"
+
     config.delivery.server_url = "http://127.0.0.1"
     config.delivery.spool_path = str(tmp_path / "outbox.sqlite3")
     config.delivery.source_page_size = 1
@@ -411,7 +411,7 @@ async def test_pages_commit_before_cursor_and_recover_from_second_page_failure(t
     source.ids = [4, 5]
     source.fail_at = 4
     try:
-        assert len(runtime._tasks) == 3
+        assert set(runtime._tasks) == {"collect", "seal", "first_send", "retry"}
         assert runtime.heartbeat.status()["running"]
         with pytest.raises(RuntimeError):
             await runtime.collect_once()
@@ -569,7 +569,7 @@ async def test_local_settlement_retries_original_outcome_before_more_http(
 async def test_failed_settlement_resends_only_owned_frozen_batch_after_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Persistent local attempt failure permits one non-overlapping same-batch retry."""
+    """Persistent retry-lane settlement failure permits only its own frozen retransmission."""
     clock = SimpleNamespace(now=1200.125)
     writes: list[bytes] = []
 
@@ -580,7 +580,7 @@ async def test_failed_settlement_resends_only_owned_frozen_batch_after_deadline(
 
     runtime = await runtime_for(tmp_path, monkeypatch, FakeSource(), clock, unavailable)
     original = runtime._spool.record_attempt
-    locked = True
+    locked = False
 
     def record_attempt(*args: Any, **kwargs: Any) -> None:
         """Keep local settlement unavailable until the test releases it."""
@@ -592,9 +592,13 @@ async def test_failed_settlement_resends_only_owned_frozen_batch_after_deadline(
     try:
         clock.now = 1500
         await runtime.seal_once()
+        await runtime.first_send_once()
+        seed_bytes = writes.pop()
+        locked = True
+        clock.now += 120
+        await runtime.retry_once()
         await runtime.upload_once()
-        await runtime.upload_once()
-        assert len(writes) == 1
+        assert writes == [seed_bytes]
         clock.now += 120
         await runtime.upload_once()
         assert len(writes) == 2 and writes[0] == writes[1]
@@ -670,25 +674,32 @@ async def test_public_v2_collect_interval_zero_observes_pages_once_without_recur
     config = TelemetryExporterConfig()
     config.collector.interval_seconds = 0
     config.collector.collect_log_counts = False
-    config.delivery.mode = "reliable_v2"
+
     config.delivery.server_url = "http://127.0.0.1"
     config.delivery.spool_path = str(tmp_path / "manual.sqlite3")
-    config.exporter.enabled = True
-    config.exporter.auth_token = "test-only"
+    config.delivery.enabled = True
+    config.delivery.auth_token = "test-only"
 
     async def idle(*args: Any) -> None:
         """Park automatic network/seal tasks, leaving the real public collection path."""
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(runtime_module, "V2SourceReader", lambda: source)
+    class InjectedSource:
+        """Keep the production constructor symbol a type, returning the fake source."""
+
+        def __new__(cls) -> FakeSource:
+            """Inject only the source instance, not the checkpoint reader protocol."""
+            return source
+
+    monkeypatch.setattr(runtime_module, "V2SourceReader", InjectedSource)
     monkeypatch.setattr(V2Runtime, "_loop", idle)
     monkeypatch.setattr(HeartbeatWorker, "_run", idle)
     hub = TelemetryHub(config)
     snapshot = {"runtime": {}, "collected_at": 1}
     collector = AsyncMock(return_value=snapshot)
-    sender = AsyncMock()
+
     monkeypatch.setattr(hub.collector, "collect", collector)
-    monkeypatch.setattr(hub.exporter, "send", sender)
+
     try:
         await hub.start()
         source.ids = [4]
@@ -697,7 +708,7 @@ async def test_public_v2_collect_interval_zero_observes_pages_once_without_recur
         assert source.cursors == [3]
         assert hub._v2_runtime._identity["source_cursor"] == 4
         collector.assert_awaited_once()
-        sender.assert_not_awaited()
+
         source.reset = True
         await hub.collect_once()
         assert hub._v2_runtime.status()["source_state"] == "reset_required"
@@ -711,7 +722,7 @@ async def test_public_v2_collect_interval_zero_observes_pages_once_without_recur
         light.assert_awaited_once()
         assert hub._v2_runtime.heartbeat_cache()["health"]["watchdog_alive"] is False
         assert source.cursors == [3, 4]
-        sender.assert_not_awaited()
+
     finally:
         await hub.stop()
 
@@ -836,31 +847,30 @@ async def test_serial_executor_settles_cancelled_transaction_before_next_owner()
         await serial.close()
 
 
-async def test_v2_hub_never_double_sends_and_does_not_open_spool_on_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Legacy remains default; opting into v2 prevents every old exporter.send path."""
+async def test_hub_uses_v2_only_and_keeps_local_collection_without_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No legacy sender exists; an unconfigured v2 endpoint still permits local snapshots."""
     config = TelemetryExporterConfig()
-    assert config.delivery.mode == "legacy"
-    assert not config.exporter.enabled
-    config.delivery.mode = "reliable_v2"
+    config.collector.interval_seconds = 0
+    config.collector.collect_log_counts = False
     config.delivery.spool_path = str(tmp_path / "must-not-exist.sqlite3")
-    config.exporter.endpoint = "http://127.0.0.1/ingest"
+    config.delivery.enabled = True
     hub = TelemetryHub(config)
-    sender = AsyncMock()
-    monkeypatch.setattr(hub.exporter, "send", sender)
-    monkeypatch.setattr(hub.collector, "collect", AsyncMock(return_value={"llm": {}}))
-    monkeypatch.setattr(hub._log_subscriber, "start", AsyncMock())
-    monkeypatch.setattr(hub._log_subscriber, "stop", AsyncMock())
+    snapshot = {"llm": {"summary": {"available": False}}}
+    monkeypatch.setattr(hub.collector, "collect", AsyncMock(return_value=snapshot))
     try:
         await hub.start()
-        await hub.collect_once()
-        assert hub.v2_mode
+        result = await hub.collect_once()
+        assert result == snapshot
         assert hub._v2_runtime is None
-        assert hub._delta_collector is None
-        assert not hub.scheduler.running
+        assert hub.delivery_status()["mode"] == "reliable_v2"
+        assert hub.delivery_status()["state"] == "not_configured"
+        assert hub.registry.stats()["collect_count"] == 1
+        assert hub._delta_collector is not None
+        assert not hasattr(config.delivery, "mode")
+        assert not hasattr(config.delivery, "endpoint")
+        assert not hasattr(hub, "exporter")
         assert not Path(config.delivery.spool_path).exists()
-        sender.assert_not_awaited()
-        config.exporter.enabled = True
-        await hub._try_export({"llm": {}})
-        sender.assert_not_awaited()
     finally:
         await hub.stop()

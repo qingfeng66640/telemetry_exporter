@@ -14,9 +14,9 @@
 --------------------------
 * **累计值**：自插件加载以来的累计条数，**只增不减**。它衡量的是
   "历史上出现过多少条 error/warning 日志"，不是"当前还有多少问题未解决"。
-  接收方**不能**把它当作瞬时活跃度，也不能跨报文做差分得出"新增多少"——
-  本插件的推送链路是 **at-most-once 且有缺口**（失败即丢弃，从不重发同一份
-  快照），差分必然失真。
+  接收方**不能**把它当作瞬时活跃度。v2 仅在相同 ``counter_epoch`` 内差分；
+  构造和显式重置都会轮换周期。重载前未观测的尾部及订阅中断仍可能缺失，
+  可靠重试只保护已冻结快照，不能恢复尚未采集的日志。
 * **级别判定**：只看 ``level`` 字段，精确匹配 ``ERROR`` / ``WARNING``。
   ``CRITICAL`` 单独计数（它比 ERROR 更严重，但不属于用户要求的 error/warning）。
 * **广播范围**：内核 logger 的事件广播**不受日志级别过滤**——即使日志级别设为
@@ -45,7 +45,9 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
+import time
 from typing import Any
+from uuid import uuid4
 
 from src.app.plugin_system.api.log_api import get_logger
 
@@ -125,6 +127,8 @@ class LogLevelCounter:
         """初始化计数器。"""
 
         self._lock = threading.Lock()
+        self._counter_epoch = str(uuid4())
+        self._counter_started_at = time.time()
         #: 普通级别的分桶计数（受容量上限约束）。
         self._counts: dict[str, int] = {}
         #: 关键级别的分桶计数（**不**受容量上限约束）。
@@ -238,6 +242,8 @@ class LogLevelCounter:
             for key in _KEY_LEVELS:
                 by_level[key] = self._key_counts.get(key, 0)
             return {
+                "counter_epoch": self._counter_epoch,
+                "counter_started_at": self._counter_started_at,
                 "error": self._key_counts.get("ERROR", 0),
                 "warning": self._key_counts.get("WARNING", 0),
                 "critical": self._key_counts.get("CRITICAL", 0),
@@ -257,6 +263,8 @@ class LogLevelCounter:
         """清空计数（插件卸载时调用，避免热重载残留）。"""
 
         with self._lock:
+            self._counter_epoch = str(uuid4())
+            self._counter_started_at = time.time()
             self._counts.clear()
             self._key_counts.clear()
             self._total = 0
@@ -374,18 +382,34 @@ def _extract_timestamp(params: Any) -> tuple[float | None, bool]:
 PASS_DECISION = "PASS"
 
 
+class LogCounterStopError(RuntimeError):
+    """日志退订未完成；只暴露固定错误码，保留句柄以便重试。"""
+
+
 class LogCounterSubscriber:
     """订阅 ``log_output`` 事件并累计 error / warning 条数。
 
     生命周期与插件绑定：:meth:`start` 订阅，:meth:`stop` 退订。
     """
 
-    def __init__(self) -> None:
-        """初始化订阅器。"""
+    def __init__(self, *, event_api: Any = None) -> None:
+        """初始化订阅器，可注入隔离事件 API 用于测试。"""
 
+        self._api = event_api
         self._counter = LogLevelCounter()
         self._temporary_id: str | None = None
         self._started = False
+        self._generation = 0
+        self._stop_lock = asyncio.Lock()
+        self._final_snapshot: dict[str, Any] | None = None
+
+    def _events(self) -> Any:
+        """延迟取得公开事件 API，不修改核心订阅行为。"""
+        if self._api is None:
+            from src.app.plugin_system.api import event_api
+
+            self._api = event_api
+        return self._api
 
     @property
     def counter(self) -> LogLevelCounter:
@@ -413,6 +437,14 @@ class LogCounterSubscriber:
 
         if self._started:
             return True
+        if self._temporary_id is not None:
+            try:
+                await self._events().unregister_temporary_handler(self._temporary_id)
+            except Exception:
+                return False
+            self._temporary_id = None
+        self._generation += 1
+        generation = self._generation
 
         async def _on_log_output(
             event_name: str,
@@ -424,6 +456,8 @@ class LogCounterSubscriber:
             也避免临时监听器被自动清理。
             """
 
+            if generation != self._generation:
+                return (PASS_DECISION, params)
             level = _extract_level(params)
             if level is not None:
                 at, bad_ts = _extract_timestamp(params)
@@ -431,7 +465,7 @@ class LogCounterSubscriber:
             return (PASS_DECISION, params)
 
         try:
-            from src.app.plugin_system.api import event_api
+            event_api = self._events()
 
             self._temporary_id = await event_api.create_temporary_handler(
                 [LOG_OUTPUT_EVENT],
@@ -452,20 +486,62 @@ class LogCounterSubscriber:
         logger.info("日志计数订阅已建立（统计 error/warning 条数）")
         return True
 
-    async def stop(self) -> None:
-        """退订并清空计数（插件卸载时调用）。"""
+    async def stop(self, *, reset: bool = True) -> dict[str, Any]:
+        """退订后返回重置前最终快照，默认仍清空；reset=False 保留周期。
 
+        调用方应在关闭 observation store 前持久化返回值。快照仅包含
+        本订阅器已经收到的事件，不保证 logger 尚未广播的尾部。
+        取消仍等退订完成，最终样本可从 last_stop_snapshot() 取回。
+        退订失败抛 LogCounterStopError，保留句柄与原计数周期，不假报成功。
+        """
+        from src.kernel.concurrency import get_task_manager
+
+        async with self._stop_lock:
+            task = get_task_manager().create_task(
+                self._finish_stop(reset=reset), name="telemetry_log_counter_stop", daemon=True,
+            ).task
+            cancelled = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if task.cancelled():
+                        raise
+                    cancelled = True
+                except Exception:
+                    break
+            result = task.result()
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
+
+    def last_stop_snapshot(self) -> dict[str, Any] | None:
+        """返回最近退订尝试冻结的快照副本，供失败或取消后的协调器恢复。"""
+        if self._final_snapshot is None:
+            return None
+        return {**self._final_snapshot, "by_level": dict(self._final_snapshot["by_level"])}
+
+    async def _finish_stop(self, *, reset: bool) -> dict[str, Any]:
+        """先完成退订，再同步冻结和重置，期间已收到的尾部仍计入旧周期。"""
         temporary_id = self._temporary_id
-        self._temporary_id = None
         self._started = False
         if temporary_id is not None:
             try:
-                from src.app.plugin_system.api import event_api
+                event_api = self._events()
 
                 await event_api.unregister_temporary_handler(temporary_id)
-            except Exception as exc:
-                logger.warning(f"日志计数退订失败（可忽略）: {type(exc).__name__}")
-        self._counter.reset()
+            except Exception:
+                self._generation += 1
+                self._final_snapshot = self._counter.snapshot()
+                raise LogCounterStopError("log_unsubscribe_failed") from None
+            self._temporary_id = None
+        # 旧回调不能污染 reset 后的新周期；失败分支保留周期并已禁用回调。
+        self._generation += 1
+        final_snapshot = self._counter.snapshot()
+        self._final_snapshot = final_snapshot
+        if reset:
+            self._counter.reset()
+        return final_snapshot
 
     def is_subscribed(self) -> bool:
         """检查本订阅器的回调是否**仍然活着**（同步版，不发事件）。
@@ -492,7 +568,7 @@ class LogCounterSubscriber:
         if not self._started or self._temporary_id is None:
             return False
         try:
-            from src.app.plugin_system.api import event_api
+            event_api = self._events()
 
             stats = event_api.get_event_stats() or {}
         except Exception:
@@ -540,7 +616,7 @@ class LogCounterSubscriber:
             self._started = False
             if old_id is not None:
                 try:
-                    from src.app.plugin_system.api import event_api
+                    event_api = self._events()
 
                     await event_api.unregister_temporary_handler(old_id)
                 except Exception:
@@ -564,7 +640,7 @@ class LogCounterSubscriber:
         before = self._counter.sentinel_seen()
         sentinel = self._counter.sentinel_level()
         try:
-            from src.app.plugin_system.api import event_api
+            event_api = self._events()
 
             # event_api.publish_event 是**合规**的发布出口（event_api 在
             # PLUGIN_API_VERSIONS 登记表内），无需直接 import 内核总线。

@@ -171,30 +171,37 @@ async def test_public_on_demand_collect_captures_v2_records_when_timer_disabled(
     config = TelemetryExporterConfig()
     config.collector.interval_seconds = 0
     config.collector.collect_log_counts = False
-    config.delivery.mode = 'reliable_v2'
+
     config.delivery.server_url = 'http://127.0.0.1'
     config.delivery.spool_path = str(tmp_path / 'manual.sqlite')
-    config.exporter.enabled = True
-    config.exporter.auth_token = 'synthetic'
+    config.delivery.enabled = True
+    config.delivery.auth_token = 'synthetic'
 
     async def idle(*args: Any) -> None:
         """关闭自动网络节拍，只测试真实Hub公开入口。"""
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(runtime_module, 'V2SourceReader', lambda: source)
+    class InjectedSource:
+        """Preserve the constructor type when injecting a non-checkpoint fake."""
+
+        def __new__(cls) -> FakeSource:
+            """Return the deterministic existing source without changing its protocol."""
+            return source
+
+    monkeypatch.setattr(runtime_module, 'V2SourceReader', InjectedSource)
     monkeypatch.setattr(runtime_module.V2Runtime, '_loop', idle)
     monkeypatch.setattr(HeartbeatWorker, '_run', idle)
     hub = TelemetryHub(config)
     monkeypatch.setattr(hub.collector, 'collect', AsyncMock(return_value={'collected_at': 1, 'runtime': {}}))
-    sender = AsyncMock(return_value=True)
-    monkeypatch.setattr(hub.exporter, 'send', sender)
+
+
     try:
         await hub.start()
         source.ids = [4]
         await asyncio.wait_for(hub.collect_once(), 2)
         assert source.cursors == [3]
         assert hub._v2_runtime._identity['source_cursor'] == 4
-        sender.assert_not_awaited()
+
     finally:
         await hub.stop()
 

@@ -3,10 +3,7 @@
 本文档面向**调用方**（前端轮询、外部采集器、运维脚本），描述插件对外暴露的
 本地 HTTP 接口。所有字段与约束均以源码为准，未做推测。
 
-本文的快照结构继续使用 `schema_version="1.1.0"`；`delivery.mode="reliable_v2"`
-的外发协议另为 `telemetry-batch/2`，接收端契约见 [`RECEIVER_GUIDE.md` §12](RECEIVER_GUIDE.md#12-可靠模式telemetry-batch2)。
-新增模式不会把本地 `/snapshot` / `/history` 变为可靠批次或逐请求查询接口。
-可靠模式仍需双端验收；本文不声明已完成部署或验收。
+本文的本地快照继续使用 `schema_version="1.1.0"`；唯一远端协议为 `telemetry-batch/2`，接收合同见 [`RECEIVER_GUIDE.md` §1](RECEIVER_GUIDE.md#1-可靠投递telemetry-batch2)。本地 `/snapshot` 与 `/history` 不会变为可靠批次或逐请求查询接口。本文不声明已完成生产部署或验收。
 
 > 与 `README.md` 的分工：README 面向「装什么、怎么配、有什么限制」；
 > 本文面向「怎么调、返回什么、字段什么意思、异常怎么办」。
@@ -18,7 +15,7 @@
 | 项 | 值 |
 |---|---|
 | 协议 | HTTP/1.1（由框架的 FastAPI 应用承载） |
-| 方法 | 全部为 `GET`（全部只读，无副作用之外的写操作） |
+| 方法 | 全部为 `GET`；`/collect` 会触发采集和更新本地状态，不是纯读；无配置修改入口 |
 | 挂载前缀 | `http_server.prefix`，默认 `/telemetry` |
 | 监听地址 | 框架 `core.toml` 的 `[http_router] host`，默认 `127.0.0.1` |
 | Content-Type | `application/json` |
@@ -36,12 +33,13 @@
 | `GET <prefix>/history` | 保留的历史快照 | 有 |
 | `GET <prefix>/compliance` | 不合规引用清单 | 有 |
 | `GET <prefix>/status` | 详细运行状态 | 有 |
+| `GET <prefix>/observations` | 待确认非计费观测分页 | 始终强制鉴权，无密钥拒绝 |
 | `GET <prefix>/health` | 最小存活探针 | **无** |
 
 ### 1.3 鉴权
 
-除 `/health` 外的端点均挂载框架的 `src.core.utils.security.VerifiedDep`
-（即 `Depends(get_api_key)`），要求请求头携带：
+除 `/health` 外的端点按下表条件挂载框架的 `src.core.utils.security.VerifiedDep`
+（即 `Depends(get_api_key)`）；启用鉴权时要求请求头携带：
 
 ```
 X-API-Key: <你的密钥>
@@ -112,69 +110,10 @@ Header 名由框架 `security/__init__.py` 的 `_API_KEY_HEADER_NAME` 决定。
 
 ### 2.1 `GET <prefix>/health`
 
-免鉴权存活探针。**刻意最小化**——不含外发器信息、不含任何错误文案，
-避免向可能对外可达的探针泄漏内网端点地址。
+免鉴权的本地存活探针，不返回 URL、凭据或错误文案。请求无参数。
+未配置时返回 `{"ok": true, "configured": false}`；已配置且 HTTP 被关闭时返回 404。
 
-**请求**：无参数。
-
-**响应 200**
-
-```json
-{
-  "ok": true,
-  "configured": true,
-  "scheduler_running": true,
-  "scheduler_enabled": true,
-  "scheduler_last_tick_at": 1763234567.89,
-  "scheduler_last_tick_age_seconds": 12.4,
-  "scheduler_stale": false,
-  "scheduler_dead": false,
-  "snapshot_available": true
-}
-```
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `ok` | bool | **心跳判定结果**：停滞或已死亡时为 `false`，否则 `true` |
-| `configured` | bool | 插件配置是否就绪；`false` 时其余字段不存在 |
-| `scheduler_running` | bool | 定时采集循环当前是否在运行 |
-| `scheduler_enabled` | bool | 是否配置了定时采集（`collector.interval_seconds > 0`） |
-| `scheduler_last_tick_at` | float \| null | 最近一次采集尝试的 Unix 时间戳；从未采集为 `null` |
-| `scheduler_last_tick_age_seconds` | float \| null | 距上次采集的秒数；从未采集为 `null` |
-| `scheduler_stale` | bool | **曾经采集过、但已长期无更新**（疑似 DB 卡死） |
-| `scheduler_dead` | bool | **曾经采集过、但循环已退出**（如致命异常） |
-| `snapshot_available` | bool | 是否已有至少一份快照 |
-
-**判定规则**
-
-```
-enabled = collector.interval_seconds > 0
-age     = now - scheduler_last_tick_at        # ���从采集时为 null
-
-scheduler_stale = enabled and age is not None and age > 2 × interval + 5
-scheduler_dead  = enabled and age is not None and not scheduler_running
-ok               = not (scheduler_stale or scheduler_dead)
-```
-
-| 组合 | 含义 |
-|---|---|
-| `enabled=false` | **正常**——`interval_seconds=0` 表示有意禁用定时采集 |
-| `age=null` | 正常——插件刚加载，尚未完成首次采集 |
-| `scheduler_dead=true` | 循环已退出；只证明历史上结束过采集尝试，**不代表成功** |
-| `scheduler_stale=true` | 距上次采集尝试过久；只说明停滞，**不保证循环仍在运行**，可与 dead 同时成立 |
-
-> 探针应直接读 `ok` / `scheduler_dead` / `scheduler_stale`，
-> 不必自己算时间戳差值。
-
-**未配置时**：
-
-```json
-{ "ok": true, "configured": false }
-```
-
-#### reliable_v2 的 `/health` 形状
-
-上面的 scheduler 字段和判定仅适用于 legacy。可靠模式返回：
+**响应 200 示例（v2 运行中）**
 
 ```json
 {
@@ -183,15 +122,48 @@ ok               = not (scheduler_stale or scheduler_dead)
   "delivery_mode": "reliable_v2",
   "runtime_running": true,
   "heartbeat_running": true,
+  "scheduler_running": false,
+  "scheduler_enabled": true,
+  "scheduler_last_tick_at": null,
+  "scheduler_last_tick_age_seconds": null,
+  "scheduler_stale": false,
+  "scheduler_dead": false,
   "snapshot_available": true
 }
 ```
 
-`delivery_mode` 标明模式；`runtime_running` 表示运行时未停止；`heartbeat_running`
-仅表示本地心跳任务还在运行。`ok` 当前只检查运行时及 seal/upload 任务存活，
-**不代表服务端确认 alive、凭据有效、已 stored/applied 或源数据完整**。
-可靠模式未开启外发/未配 URL 时可以是 `configured=true` 但 `ok=false`。
-完整诊断看 `/status` 的 `delivery`，不要从 legacy scheduler 状态推断 v2 健康度。
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | bool | 按下述规则计算的本地任务状态；不是远端存活或完整投递保证 |
+| `configured` | bool | Hub 是否就绪；false 时其余诊断字段不存在 |
+| `delivery_mode` | str | 固定 `reliable_v2`，不是可切换的配置项 |
+| `runtime_running` | bool | v2 运行时未处于停止状态 |
+| `heartbeat_running` | bool | 本地心跳任务仍运行，不表示远端最近接受了 nonce |
+| `scheduler_running` | bool | 本地 scheduler 是否运行；v2 运行时由独立 collect 任务替代它 |
+| `scheduler_enabled` | bool | 仅表示 `collector.interval_seconds > 0`，不表示本地 scheduler 实际启动 |
+| `scheduler_last_tick_at` | float \| null | 本地 scheduler 最近结束一次采集尝试的 Unix 秒；从未尝试为 null |
+| `scheduler_last_tick_age_seconds` | float \| null | 距该次尝试的秒数；从未尝试为 null |
+| `scheduler_stale` | bool | 已有 tick，且距离上次尝试超过 `2 × interval + 5` 秒 |
+| `scheduler_dead` | bool | 已有 tick、周期大于 0，但本地 scheduler 已退出 |
+| `snapshot_available` | bool | 本地是否已有至少一份快照 |
+
+**当前判定规则**
+
+```text
+enabled = collector.interval_seconds > 0
+age = now - scheduler_last_tick_at  # 从未尝试时为 null
+scheduler_stale = enabled and age is not None and age > 2 × interval + 5
+scheduler_dead = enabled and age is not None and not scheduler_running
+local_ok = not (scheduler_stale or scheduler_dead)
+delivery_ok = runtime_running and delivery.tasks.seal and delivery.tasks.first_send and delivery.tasks.retry
+ok = delivery_ok if runtime_running else local_ok
+```
+
+v2 运行时本地 scheduler 常为 false/null，这是预期；采集任务看 `/status` 的
+`delivery.tasks.collect`（周期为 0 时可缺席）。未启用投递或 URL 留空时走本地采集，
+`runtime_running=false` 本身不令 `ok=false`；刚加载尚无 tick 时也可能 `ok=true`。
+当前 `ok` 不检查心跳成功、凭据、源覆盖或 ACK；即使 `ok=true`，仍可能有暂停或积压。
+完整诊断请看 `/status`，不要用探针证明远端 alive、stored/applied 或源数据完整。
 
 ### 2.2 `GET <prefix>/snapshot`
 
@@ -233,7 +205,9 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 ### 2.3 `GET <prefix>/collect`
 
-**触发一次实时采集**并返回结果。
+**触发一次实时采集**并返回本地快照。v2 运行时同时等待一次源观察，
+但不强制封窗或立即上传；`collected=true` 不证明明细已完整入队、stored 或 applied，
+还须检查 `/status` 的 `delivery.source_state`、coverage 与积压。
 
 > ⚠️ 这是唯一会产生数据库负载的端点。插件已实现 single-flight：
 > 并发请求会被合并为一次真实采集；但**非并发的连续调用**每次都会真实查库。
@@ -279,103 +253,71 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 ### 2.5 `GET <prefix>/status`
 
-详细运行状态。含外发器诊断信息。
+返回本地采集、注册表和可靠投递状态，不返回 server URL 或凭据。
 
-> `/status` 与 `/health` 的鉴权策略**不同**：`/health` 始终免鉴权，
-> `/status` 与其余敏感端点一样挂载鉴权依赖。未开启鉴权时二者都可匿名访问；
-> 路径分离本身不构成安全边界。
-
-**请求**：无参数。
+> `/status` 与 `/health` 的鉴权策略不同：`/health` 始终免鉴权；`/status` 与其他敏感端点按本地 HTTP 鉴权配置保护。
 
 **响应 200**
 
 ```json
 {
-  "scheduler": {
-    "running": true,
-    "interval": 60.0
-  },
-  "registry": { ...同 2.2... },
-  "exporter": {
-    "active": true,
-    "paused": false,
-    "endpoint_configured": true,
-    "consecutive_failures": 0,
-    "last_error": null,
-    "last_success_at": 1763234500.1,
-    "last_attempt_at": 1763234560.2,
-    "next_allowed_at": 0.0,
-    "interval_seconds": 300.0,
-    "inflight": 0
+  "scheduler": { "running": false, "interval": 60.0 },
+  "registry": { ... },
+  "delivery": {
+    "mode": "reliable_v2", "running": true, "window_seconds": 300,
+    "source_state": "ready", "tasks": { ... },
+    "transport": { "registered": true, "paused": false },
+    "heartbeat": { "state": "alive", "running": true },
+    "delivery": { "outbox_batches": 0, "held_batches": 0 }
   },
   "http_prefix": "/telemetry"
 }
 ```
 
-响应另含 `delivery`（legacy 为 `{"mode":"legacy"}`，可靠模式见 §2.5.1）。
-可靠模式保留旧 `exporter` / `scheduler` 诊断对象，但它们不参与 v2 发送；
-即使旧 `exporter.active` 为 true 也不能据此判定 v2 已发包。
-
-**legacy exporter 字段语义**
-
-| 字段 | 说明 |
-|---|---|
-| `active` | 同时满足 `exporter.enabled` 且 `endpoint` 非空 |
-| `instance_id` | 本实例标识（外发报文的 `source.instance_id`）；默认随机值，重启即变 |
-| `paused` | 熔断中。**不会自动恢复**，需 `/telemetry reset-exporter` 或重载插件 |
-| `endpoint_configured` | bool | `endpoint` 是否非空（**不含地址本身**，避免泄漏内网端点） |
-| `consecutive_failures` | 连续失败次数；成功即清零 |
-| `last_success_at` | 最近一次**成功**外发的 Unix 时间戳；从未成功为 `null` |
-| `last_error` | **已脱敏**的最近错误：只含异常类型、HTTP 状态码、`scheme://host/path`（去 userinfo 与 query） |
-| `last_attempt_at` | 上次**发起**请求的时刻（失败也计数），用于观察节流 |
-| `next_allowed_at` | 退避解除的时刻；`0.0` 表示当前无退避 |
-| `interval_seconds` | 当前生效的外发节流周期（回显配置值） |
-| `inflight` | 在途外发数，恒为 0 或 1 |
+Delivery 是唯一远端传输状态；其运行不代表当前无积压、批次已应用或心跳当前仍有效。状态字段与 HELD/fencing 恢复语义见 §2.5.1。
 
 ### 2.5.1 可靠模式的 `delivery` 状态
 
-`GET /status`、`telemetry_exporter:service:telemetry` 的 `get_status()` 与 `/telemetry`
-均带 `delivery` 字段。legacy 值为 `{"mode":"legacy"}`；可靠模式未启动时为
-`{mode:"reliable_v2", running:false, state:"not_configured", attribution_status:"unknown", attribution_complete:false}`。
-运行中结构如下（表中路径相对于顶层 `delivery`）：
+`GET /status`、Service `get_status()` 和 `/telemetry` 命令均返回该状态。未启用时 `state="not_configured"`；启动后的字段描述与安全边界仍适用。
 
 | 字段 | 含义 |
 |---|---|
-| `mode` / `running` / `window_seconds` | `reliable_v2`、运行时未停止、固定 300s；running 不是上传成功 |
-| `source_state` | `not_started` / `ready` / `partial` / `unavailable` / `reset_required`；ready 也不证明历史无遗漏 |
-| `attribution_status` / `attribution_complete` | 当前固定 `unknown` / `false`，仅表示精确组件归属无可信源；不表示逐请求 `request_name` 缺失 |
-| `last_error` | 安全短 code 或 null；不回显响应正文、URL 或秘密 |
-| `settlement_pending` | 自有在途批次的本地 ACK/重试写回尚未完成；下次 tick 优先结算，不等重启才能恢复 |
-| `tasks` | collect/seal/upload 各任务是否尚未结束；源采集周期为 0 时无 collect 任务 |
-| `delivery` | Spool 安全缓存，见下表；状态调用不现场查 SQLite |
-| `transport` | `registered`、`paused`、`pause_reason`、`last_error`；不含 owner/writer/凭据/地址 |
-| `heartbeat` | `state`、`running`、`last_error`、`last_alive_at_ms`；不含 session/challenge |
+| `mode` / `running` / `window_seconds` | 固定 `reliable_v2` / 运行时状态 / 300 秒观察窗 |
+| `source_state` | `not_started` / `ready` / `partial` / `unavailable` / `reset_required`；ready 不证明源历史无遗漏 |
+| `attribution_status` / `attribution_complete` | `unknown` / false 表示组件归属无可信来源，不表示 `request_name` 缺失 |
+| `last_error` | 安全短 code 或 null；不含响应正文、URL 或秘密 |
+| `settlement_pending` | 任一投递线的本地 ACK/重试结算未完成；运行时保留责任并优先重试 |
+| `lanes.first_send` / `lanes.retry` | 各线独立状态：`busy`、`settlement_pending`、`ack_pending`、`inflight_batches`、`pending_batches`；ACK 待落盘不等于已应用 |
+| `tasks` | collect/seal/first_send/retry 是否运行；采集周期为 0 时 collect 可缺席；首次投递与到期重试各自独立 |
+| `delivery` | Spool 安全缓存，不现场访问 SQLite |
+| `transport` | 注册、凭据暂停/围栏和安全错误状态 |
+| `heartbeat` | nonce 心跳状态与最后 alive 时间；不含 session/challenge |
 
-因此 Spool 字段的完整路径是 **`delivery.delivery.*`**，不是把 Spool 字段摊平到外层。
+Spool 字段位于 `delivery.delivery.*`：
 
-| Spool 字段 | 含义 |
+| 字段 | 含义 |
 |---|---|
-| `ready` | 已有源基线且没有源重置闩锁；不等于队列已确认 |
-| `source_reset_required` | 持久的源重置暂停标记；禁止继续读取明细，旧批仍可发送，重启不会自动解除 |
-| `window_seconds` / `next_seq` | 固定窗口秒数 / 下一个待封存序号 |
-| `outbox_batches` / `outbox_bytes` | 未 ACK 批数与其冻结内容字节数；不等于磁盘总占用 |
-| `oldest_unacked_at_ms` | 最旧未 ACK 批创建时间，Unix 毫秒或 null |
-| `held_batches` / `inflight_batches` | 待人工核查批数 / 当前在途批数 |
-| `last_observed_window_end` | 最近观察所在窗口的结束秒数或 null；不是完整覆盖承诺 |
-| `applied_through_seq` | 最近有效整批回执携带的服务端应用水位，初始 -1；是缓存而非实时查询 |
-| `logical_bytes` / `physical_bytes` | 逻辑占用 / 数据库及 WAL、SHM 的物理字节数 |
-| `max_bytes` / `reserve_bytes` | 生效的总预算 / 回执回收保留预算 |
-| `overcapacity` / `clock_regressed` | 容量背压 / 显著时钟倒退，需要告警与核查，不自动丢数据 |
+| `ready` / `source_reset_required` | 源基线可读且无 reset 闩锁；reset 为持久暂停状态 |
+| `window_seconds` / `next_seq` | 固定窗口及下一个待封存序号 |
+| `outbox_batches` / `outbox_bytes` | 未 ACK 批数及冻结内容字节数 |
+| `oldest_unacked_at_ms` | 最旧未 ACK 批创建时间或 null |
+| `held_batches` / `inflight_batches` | 待人工核查批及当前在途批 |
+| `first_send_pending_batches` / `retry_pending_batches` | 首次待发批 / 重试待发批；重试待发数包含尚未到期批，不表示当前可领取 |
+| `first_send_inflight_batches` / `retry_inflight_batches` | 各投递线当前在途批数，每线最多一批 |
+| `last_observed_window_end` | 最近观察窗口结束时间；不是完整覆盖保证 |
+| `applied_through_seq` | 最近收到的应用水位缓存 |
+| `logical_bytes` / `physical_bytes` | 逻辑预算用量及 SQLite/WAL/SHM 文件用量 |
+| `max_bytes` / `reserve_bytes` | 当前 Spool 总预算与 ACK/回收预留预算 |
+| `overcapacity` / `clock_regressed` | 背压或显著时钟倒退标志 |
+| `restart_recovery_required` | 宿主取消后存在未落盘的内存结算结果；原冻结批留待重启幂等恢复，不代表本地 ACK 已提交 |
 
-心跳 `state` 可为 `not_started`、`registration_required`、`ready`、`alive`、
-`reconnecting`、`paused`、`stopped`。`last_alive_at_ms` 来自最近确认的服务端时间；
-本地历史值不会随超时自动变成当前 alive 证明，应结合服务端 120s TTL 状态。
+`/telemetry retry-delivery` 只恢复当前已加载的凭据尝试，不解除 HELD、注册冲突或 server fencing，不强制立刻上传。更换 key 后须重载插件。
 
-**人工恢复边界**：OPERATOR 命令 `/telemetry reset-exporter` 在 v2 调用
-`resume_credentials`，只允许重试当前已加载凭据；不读取新的配置文件、不强制立即发送、
-不取消持久退避、不解除 HELD/注册冲突，尤其不能解除 `server_fenced`。
-换 key 需重载；不得以自动换 writer、删除队列或重启抢占循环绕过围栏。
-源 ID 倒退的 `reset_required` 也不会自动创建新 epoch。恢复成功返回值不是交付成功证明。
+### 2.5.2 `GET <prefix>/observations`
+
+独立非计费观测查询，始终挂载框架 `VerifiedDep`，无核心密钥时拒绝访问；不会继承旧快照端点的无鉴权兼容行为。参数 `limit` 默认 20、最大 100，`cursor` 是绑定筛选和上界的不透明游标，`kind` 可筛选 `llm_before`、`llm_after`、`llm_failed`、`log_counts`。返回 `data` 与 `meta.billing=false`；不提供与请求 facts 的猜测关联，不累加到计费总量。Service 同名能力为 `get_observations(limit=20, cursor=None, kind=None)`。
+
+本地 `data` 仅列出待确认 outbox，不是永久观测历史；精确 ACK 后记录会回收。分页固定插入上界，但不会为分页保留已 ACK 删除项；继续翻页须保持相同 `kind`。观测未启用时返回空页和明确状态，不打开真实源数据库；数据库配置及源侧边界见参数文档。
 
 ### 2.6 `GET <prefix>/compliance`
 
@@ -401,14 +343,16 @@ ok               = not (scheduler_stale or scheduler_dead)
 > **边界差异**：本端点在 Hub **未配置**时仍返回 200 与完整清单
 > （合规登记是静态的，不依赖运行时）；只有 Hub 已配置且
 > `http_server.enabled = false` 时才返回 404。
-> 其余端点在未配置时返回 §1.6 的 `{configured: false, reason}` 信封。
+> `/health` 返回最小 `{ok, configured}`；其余端点在未配置时返回 §1.6 的信封。
 
 **运维用途**：`count > 0` 说明插件仍含不合规引用。
 框架补齐 `telemetry_api` 后，此处应归零——可用作补齐进度的检查点。
 
 ## 3. 快照数据结构
 
-`snapshot` 是所有端点共用的核心结构。**正常情况下顶层有 12 个键**；调用方仍须容忍新增字段。
+`snapshot` 是本地快照/历史/采集接口共用的结构，不是远端批次 payload。
+**正常情况下顶层有 12 个键**；调用方仍须容忍新增字段。`recent_limit` 和
+`collect_llm_delta` 仍生效，但 local recent、分组与 delta 不进入 v2 用量真源。
 
 > ⚠️ **v2 源重置后是精简快照**：检测到 `source_reset_required` 时插件只采集内存健康，
 > `/snapshot`、`/history` 与 Service 返回值可能只有 `runtime`、`llm` 两个键，
@@ -456,8 +400,8 @@ ok               = not (scheduler_stale or scheduler_dead)
 { "available": false, "reason": "<异常类型名>" }
 ```
 
-**`reason` 永远只含异常类型名**（如 `"TimeoutError"`、`"RuntimeError"`），
-不含异常原文——原文可能内嵌本机绝对路径与用户名。完整原因请查本地日志。
+**`reason` 使用异常类型名或固定短标识**（如 `RuntimeError`、`timeout after 5.0s`、
+`source_reset`），不含异常原文——原文可能内嵌本机路径与用户名。完整原因请查受保护的本地日志。
 
 **调用方必须逐段检查 `available`**，不能假设 `data` 一定存在。
 任一段失败**不会**导致整次采集失败——插件的核心不变量。
@@ -484,10 +428,10 @@ ok               = not (scheduler_stale or scheduler_dead)
 `float` 字段可能为 `null`，语义是"未知或超出可表示范围"。
 
 原因：JSON 规范（RFC 8259）**不允许** `NaN` / `Infinity`。
-**legacy 外发与 `/telemetry` 命令输出**会先把非有限数编码为 `null`，
-以保证报文能被 Go / Java / C# / Rust 等严格解析器接受；
-**本地 HTTP 端点没有这一层统一清洗**，返回对象仍可能含非有限数，
-严格 JSON 解析器可能拒绝它。跨进程消费请优先读外发报文，或自行容错。
+`/telemetry` 命令输出先把非有限数编码为 `null`；本地 HTTP 端点没有统一清洗，
+返回对象仍可能含非有限数，框架序列化或严格解析器可能拒绝它。调用方还须处理非 2xx。
+v2 使用另一套严格协议：不允许浮点，成本和安全快照中的非负有限小数编码为规范十进制字符串，
+无法安全表达的快照值置 null；不能将 wire 字段类型直接套用到本地快照。
 
 > ⚠️ **接收端必须判空**：Go 的 `float64` 会把 `null` **静默变成 0**，
 > 而 C#/Rust 的非空字段会直接抛异常。
@@ -499,8 +443,8 @@ ok               = not (scheduler_stale or scheduler_dead)
 
 ### 3.1.3 `reason` 是安全公开标识
 
-`reason` **会随快照外发并出现在 `/status`、`/telemetry` 命令与聊天记录中**，
-因此它**不包含原始异常文案**——原始文案（如
+`reason` 可能出现在本地 API、命令与聊天记录中，因此不包含原始异常文案。
+v2 安全快照进一步把保留的 reason 规范为 `source_unavailable`，不直接发送本地信封。原始文案（如
 `unable to open database file: C:\Users\<用户名>\data.db`）可能泄漏
 本机账号与目录结构。
 
@@ -570,17 +514,18 @@ ok               = not (scheduler_stale or scheduler_dead)
 | `total_cache_hit_tokens` | 缓存命中 token |
 | `total_cost` / `avg_latency` | 成本与延迟 |
 | `model_name` / `model_identifier` | 原始模型名称 / 模型 ID，按源值输出 |
-| `api_provider` | legacy 旧字段，实际为 base URL，按源值输出；不是安全的供应商别名 `provider_id` |
+| `api_provider` | 本地字段，实际为 base URL，按源值输出；不是安全供应商别名 `provider_id` |
 
-客户端不对模型身份、`request_name` 或 base URL 做哈希。`stream_id` 在框架源头已为哈希值，
-客户端只原样透传。legacy 会发送 `api_provider` 原值（base URL）；v2 协议不携带该 URL，
-缺少可信供应商别名时 `provider_id` 为 null。
+本地字段不做额外哈希；聊天 `stream_id` 沿用框架哈希值。模型/请求名分组、
+`api_provider` 与聊天流 ID 不进入 v2 安全快照。v2 明细保留真实模型身份，但不带 provider URL，
+缺少可信供应商别名时 `provider_id=null`。传输 `stream_id` 另为持久 UUID，不是聊天流 ID。
 
 #### 3.3.3 `llm.by_request_name.data[]`
 
 除计数/token/成本外，含 `request_name`。该字段作为请求来源标签，不做哈希或分段替换；
-包括冒号、外部变体及框架追加的后缀。v2 将 ASCII 控制字符转义为 `\uXXXX`，并将字段按字符限制在 256 字符；
-legacy 快照保留完整源值。接收方可据此展示请求来源；不要在其中放入凭据或其他不应发送的数据。
+包括冒号、外部变体及框架追加的后缀；本地快照保留完整源值。
+v2 明细中的同名字段将 ASCII 控制字符转义为字面 `\uXXXX`，转义后最多 256 字符，
+不拆开一个转义单元。不要在请求标签中放入凭据或其他不应发送的数据。
 
 #### 3.3.4 `llm.by_stream.data[]`
 
@@ -721,6 +666,8 @@ legacy 快照保留完整源值。接收方可据此展示请求来源；不要�
 {
   "available": true,
   "data": {
+    "counter_epoch": "550e8400-e29b-41d4-a716-446655440000",
+    "counter_started_at": 1763234000.0,
     "error": 12,
     "warning": 48,
     "critical": 1,
@@ -741,7 +688,9 @@ legacy 快照保留完整源值。接收方可据此展示请求来源；不要�
 | `warning` | int | `WARNING` 级别日志累计条数 |
 | `critical` | int | `CRITICAL` 级别日志累计条数 |
 | `total` | int | 所有级别日志累计条数（含 INFO/DEBUG） |
-| `last_event_at` | float \| null | 最后一条日志的 Unix 时间戳；从未有日志时为 `null` |
+| `last_event_at` | float \| null | 最后一条有效日志时间戳（Unix 秒）；尚无有效时间戳为 `null` |
+| `counter_epoch`（可选） | str | 计数生命周期 UUID；构造或显式 reset 时轮换，不等于投递 stream_id |
+| `counter_started_at`（可选） | float | 本地计数周期开始的 Unix 秒；v2 编码为规范十进制秒字符串，并与 counter_epoch 成对提供 |
 | `by_level` | obj | 按级别分桶的计数。普通级别最多 32 个；关键级别（ERROR/WARNING/CRITICAL）**恒在**（即使为 0）且不占配额，故 `by_level["ERROR"]` 与顶层 `error` **恒等** |
 | `other_levels` | int | 级别名不合规或超出 32 个配额而被归并的条数 |
 | `bad_timestamps` | int | 时间戳**存在但无法解析**（或非有限值 NaN/Inf）的条数 |
@@ -749,15 +698,15 @@ legacy 快照保留完整源值。接收方可据此展示请求来源；不要�
 | `scope` | str | 固定 `"this_process"`，标注作用域 |
 
 > ⚠️ **口径：累计值，不是瞬时值，也不是"当前未解决的数量"。**
-> 它统计的是**自插件加载以来**产生过多少条 error/warning 日志，
-> **只增不减**。它衡量"历史上出现过多少问题"，**不代表**此刻还有多少问题未解决。
+> 它统计当前计数周期（插件加载或显式 reset 后）已观测到多少条 error/warning 日志，
+> 在同一 epoch 内只增不减。它衡量"历史上出现过多少问题"，**不代表**此刻还有多少问题未解决。
 
 > ⚠️ **不能把跨报文差分直接当成区间真实新增总数。**
-> Omphalos 可在同一计数生命周期（epoch）内，对已去重、按时间排序、
+> Omphalos 以同一 `counter_epoch` 而非传输 `stream_id` 分组，对已去重、按时间排序、
 > 有基线且未回落的累计值计算**已观测增量**，同时保留累计显示。
-> 不能跨重启/重载直接相减；缺基线、漏报、订阅缺口可能低估所选区间。
-> 插件没有提供可证明连续性的 epoch 字段；稳定 `instance_id` 也不证明未重启。
-> 因此差分仅供观测，不能承诺区间真实总数。接收规则见 `RECEIVER_GUIDE.md` §2.4。
+> epoch 缺失、变化、缺基线或重载间未观测尾部须保留 partial，不能跨周期直接相减。
+> epoch 只标识计数生命周期，不证明订阅连续或采集完整；可靠重试只保护已冻结快照，
+> 无法恢复未采集日志。不能声称日志零丢失或精确全量，见 [接收指南 §1.3](RECEIVER_GUIDE.md#13-固定观察窗与计量事实)。
 
 > ⚠️ **与日志级别设置无关。**
 > 内核 logger 的事件广播**不受日志级别过滤**——即使全局日志级别设为
@@ -768,6 +717,11 @@ legacy 快照保留完整源值。接收方可据此展示请求来源；不要�
 > ⚠️ **不包含日志内容。**
 > 本段只有条数，**不含**任何日志消息文本、logger 名或元数据。
 > 日志内容可能含用户数据与本机路径，不随报文出境。
+
+> **本地分桶与 v2 外发不同。** 下述最多 32 个普通级别的规则适用于本地快照。
+> v2 `logs.data.by_level` 只允许 `TRACE` / `DEBUG` / `INFO` / `SUCCESS` /
+> `WARNING` / `ERROR` / `CRITICAL` 七个固定键；其他级别只将数量归并到
+> `other_levels`，不外传原始级别名。缺键不补零，非法计数或归并溢出保留为 null。
 
 > 🔒 **`by_level` 的键经过治理。**
 > `level` 字段来自日志调用方，是**外部可控**的字符串。插件只把
@@ -825,9 +779,10 @@ legacy 快照保留完整源值。接收方可据此展示请求来源；不要�
 
 ### 3.10 `llm_delta`（显式区间增量）
 
-**本节仅适用于 legacy**：默认由 `collector.collect_llm_delta = true` 开启，与 `llm` 的滑动窗口统计并存。
-reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由独立源读取器进入持久批次，
-不能套用下文的首次回扫或失败不重放规则。
+**本节仅描述本地观测**：默认由 `collector.collect_llm_delta = true` 开启，
+与 `llm` 的滑动窗口统计并存；即使启用 v2，本地开关也仍生效。
+本段不进入 wire、不参与远端用量。v2 明细由独立读取器进入持久批次，
+其首次源基线不回补历史，不能套用本地 delta 的首次回扫规则。
 以下是一次**正常采集**的结构示例；`summary`、`by_model` 与 `by_request_name`
 在 `data` 内直接存值，**没有各自的 `available` 信封**：
 
@@ -866,10 +821,10 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 | `summary` | obj | 与 `llm.summary.data` 同名的请求、成功/失败、token、缓存、成本、比率和延迟字段；**没有 `window_hours`** |
 | `by_model` | array | 按模型聚合，单次采集最多 20 行；请求计数叫 `total_requests`，含 token、缓存命中/未命中 token、成本与 `avg_latency` |
 | `by_request_name` | array | 按请求名聚合，单次采集最多 20 行；请求计数叫 **`request_count`**，平均延迟叫 **`average_latency`**，并含 token、缓存、成本、成功/失败与请求时间等字段 |
-| `by_model_truncated` / `by_request_name_truncated` | bool（可选） | 对应分组被截断或无法完整提供；wire 聚合可省略该维度，不能把空数组当零用量 |
+| `by_model_truncated` / `by_request_name_truncated` | bool | 对应维度超限时清空分组并标 true，不能把空数组当零用量；仅限本地段 |
 
 `by_model` 与 `by_request_name` 中的 `model_name` / `model_identifier` 及其集合始终保留原值；
-旧 `api_provider` / `base_urls` 实际是 URL，沿用 §3.3.2 的 URL 保护规则。
+本地 `api_provider` / `base_urls` 实际是 URL，沿用 §3.3.2 的访问保护边界，不进入 v2。
 `by_request_name.request_name` 仍沿用 §3.3.3。分组行有数量上限；空数组也可能是归因维度截断，
 **不能把分组行之和当作全量 summary，或把空数组当成区间零请求**。
 
@@ -886,23 +841,20 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 - `partial=false` 的计数、token、成本，可在**同一 client 去重、验证边界无重叠及
   覆盖范围**之后相加；缺失区间须保留缺口，不能补零或声称整段完整。
   成功率、缓存率、平均延迟**不可直接相加**，应由相应计数加权或重算。
-- 本地 `/snapshot`、`/history` 保存的是**采集快照**。外发时为保留尚未尝试的增量，
-  一个 wire 快照可能合并多个采集区间的 `llm_delta`；不要假定同一 `collected_at`
-  的本地与 wire delta 完全相同，也不要用 `sent_at` 替代区间边界。
-  聚合含 partial 或区间不连续时，整个聚合仍为 partial；不能拆出看似正常的数值计账。
-  wire 无待发增量时可返回 `available=false, reason="no pending delta"`。
-- 实际推送尝试失败仍丢弃、不重放。采集失败、停机、重载或服务端丢弃也会留下缺口；
-  legacy 链路仍是 **at-most-once 的遥测，不是可靠计费或精确账单**；不描述 reliable_v2 的持久投递语义。
+- `/snapshot`、`/history` 保存的是本地采集快照；delta 水位仅在内存中，历史容量有限。
+  采集失败、停机、重载或历史淘汰会留下观测缺口，不提供可靠计费或精确账单保证。
+  本地 delta 不合并为远端待发内容；不要把它与 v2 request_records 或 aggregate_rows 相加。
 
 关闭时返回 `{"available": false, "reason": "delta collection disabled"}`；
 统计未启用、取数失败或超时同样返回不可用信封，而不是伪造全零增量。
-生产消费与去重规则见 [`RECEIVER_GUIDE.md` §2 / §5](RECEIVER_GUIDE.md)。
+远端 v2 的独立计量与 ACK 规则见 [接收指南 §1.3–1.6](RECEIVER_GUIDE.md#13-固定观察窗与计量事实)。
 
 ## 4. 身份字段传递
 
-客户端不对 `model_name`、`model_identifier`、`request_name` 或 base URL 做哈希。
-`stream_id` 在框架源头已哈希，客户端按原值透传。legacy 快照与外发会包含原始
-`api_provider` / `base_urls`；v2 协议不携带 base URL。不要在请求名或供应商 URL 中放凭据。
+本地快照保留 `model_name`、`model_identifier`、`request_name` 与 provider URL 源值；
+聊天 `stream_id` 沿用框架哈希。保护本地 API，不要把完整本地快照当作 v2 payload。
+v2 保留真实模型身份与经控制字符转义/限长的请求名，不发送 provider URL、聊天流 ID 或正文；
+传输 `stream_id` 为独立 UUID。精确组件 `origin_*` 无可信来源时为 null/unknown，不从请求名推断。
 
 ## 5. 异常与排查
 
@@ -914,8 +866,9 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 | 401/403 | 未带 `X-API-Key`，或核心未配 `api_keys` 而插件开了 `require_auth` |
 | 200 但 `snapshot: null` | 尚未完成首次采集；检查 `collector.interval_seconds` 是否为 0（0 = 禁用定时采集） |
 | 某段 `available: false` | 看该段 `reason`；多为对应框架 API 未初始化或超时 |
-| `exporter.paused: true` | 连续失败达阈值。修复端点后执行 `/telemetry reset-exporter` 或重载插件 |
-| `scheduler_running: false` | 定时采集循环已停止（`interval_seconds=0` 会导致此状态，属预期） |
+| `delivery.transport.paused: true` | 检查凭据拒绝或 fencing；`retry-delivery` 仅重试当前凭据，不解除 HELD/fence |
+| `delivery.delivery.held_batches > 0` / `source_state=reset_required` | 保留 Spool 与原始证据，人工核查冲突/源重建；不能删库跳过 |
+| `scheduler_running: false` | 周期为 0 或 v2 接管采集时属预期；v2 请查 delivery.tasks/source_state |
 | 响应体巨大 | 调小 `history_size`；`/history` 无分页 |
 
 ### 5.2 日志对照
@@ -925,13 +878,14 @@ reliable_v2 不启用此采集器，本地 delta 段不可用；完整明细由�
 | 前缀 | 关注点 |
 |---|---|
 | `telemetry_exporter.collector` | 单个数据源超时/失败/脱敏降级 |
-| `telemetry_exporter.exporter` | 外发失败（文案已脱敏）、退避、熔断 |
 | `telemetry_exporter.scheduler` | 调度循环死亡（`FATAL ... 调度循环将退出`） |
 | `telemetry_exporter.router` | 鉴权状态与路由挂载 |
 | `telemetry_exporter`（插件级） | 加载/卸载、就绪横幅 |
 
-> **对外字段已限制**：`last_error`、快照 `reason` 与外发日志不含解释器绝对路径、
-> 不含外发 URL 的 userinfo 与 query。
+v2 错误以 `/status` 的 `delivery.last_error`、`transport` 和 `heartbeat` 安全短 code 排查。
+
+> **对外诊断字段已限制**：delivery 状态不含端点 URL、凭据或 HTTP 响应正文；
+> 本地快照 `reason` 不含原始异常。
 > 但**本地采集日志仍可能保留异常原文**（含本机路径），
 > 长期留存或转交前须按机密日志处理。
 
@@ -1003,19 +957,17 @@ else:
 
 | 版本号 | 当前位置与值 | 覆盖范围 |
 |---|---|---|
-| `schema` | 报文信封顶层，**`1.1.0`** | `type` / `source` / `sent_at` / `dedup_key` / `payload` |
-| `payload.schema_version` | 快照内，**`1.1.0`** | 各数据段与字段，包含 `llm_delta` |
-| `protocol` | 可靠批次 content/注册，**`telemetry-batch/2`** | 与 legacy schema 独立；固定窗口、完整记录、stored ACK、独立心跳 |
+| `schema_version` | 本地快照，**`1.1.0`** | 本地运维数据段，含可选 recent 与本地 llm_delta |
+| `protocol` | v2 content/注册，**`telemetry-batch/2`** | 固定窗口、完整已观察记录、stored ACK、独立心跳 |
 | 插件版本 | `manifest.json`，**`1.0.0`** | 插件发布版本，不是 wire schema |
 | 最低核心版本 | manifest 的 `min_core_version`，**`1.0.0`** | 核心兼容下限，不是 wire schema |
 
-旧协议的两个 schema 独立演进；本次文档同步不另升插件版本，也不承诺「新增字段永不升版」。
-**以下容忍未知内容与 202 策略仅适用于 legacy**；reliable_v2 使用严格字段白名单、
-canonical 编码和整批 200/201 stored 回执，不把旧行为带入新协议。
-legacy 接收端须容忍未知字段/段，不能依赖固定键数或精确版本白名单阻断扩展。
-Omphalos 旧 `/ingest` 对业务拒绝/格式异常也返回 202，但这不是持久化确认；
-严格 401/400 策略的 `demo_receiver` 不能代替生产接收策略。
-详见 [`RECEIVER_GUIDE.md` §2.1.1](RECEIVER_GUIDE.md)。
+本地快照仍供运维使用，但不再有旧快照外发信封。远端只接受 v2 的严格字段白名单、
+canonical 编码与匹配的整批 HTTP 200/201 stored/already_stored 回执；普通 2xx 不是 ACK。
+接收端旧 `POST /ingest` 返回 410，`GET /ingest/health` 仅显示 disabled。
+既有前端 `/api/*` 改由 v2 正式投影供数，不混旧表、不自动删现有 DB；
+公开 recent 查询返回 `admin_auth_required`，逐请求明细保留管理员鉴权入口。
+详见 [接收指南 §1.8](RECEIVER_GUIDE.md#18-受权管理查询与告警)。
 
 ### 7.2 稳定契约
 
@@ -1041,11 +993,11 @@ Omphalos 旧 `/ingest` 对业务拒绝/格式异常也返回 202，但这不是�
 
 | 异步方法 | 返回与副作用 |
 |---|---|
-| `get_snapshot()` | 最近本地快照或 None；不采集，不读取可靠批次明细 |
-| `collect()` | single-flight 采集本地快照；未配置时抛 RuntimeError；legacy 可能尝试外发，v2 运行时等待可靠明细采集，不强制封窗或立即上传 |
-| `get_status()` | 未配置返回 `{configured:false}`；已配置含 configured/scheduler/registry/exporter/delivery/http_prefix；v2 状态见 §2.5.1 |
+| `get_snapshot()` | 最近本地快照或 None；未配置也返回 None；不采集，不读取可靠批次明细 |
+| `collect()` | single-flight 采集本地快照；未配置时抛 RuntimeError；v2 运行时同时等待可靠源观察，不强制封窗或立即上传 |
+| `get_status()` | 未配置返回 `{configured:false}`；已配置含 configured/scheduler/registry/delivery/http_prefix，无 exporter；v2 状态见 §2.5.1 |
 
-`/telemetry`、`/telemetry collect`、`/telemetry compliance`、`/telemetry reset-exporter`
-均需 OPERATOR。reset-exporter 在 legacy 清熔断和退避，在 v2 只执行人工凭据重试；
-Service 没有公开的 `resume_credentials()` 方法或逐请求分页方法。
-逐请求/模型查询属于接收端受权管理 API，见 [`RECEIVER_GUIDE.md` §12.8](RECEIVER_GUIDE.md#128-受权管理查询与告警)。
+`/telemetry`、`/telemetry collect`、`/telemetry compliance`、`/telemetry retry-delivery`
+均需 OPERATOR。retry-delivery 只允许重试当前已加载凭据；不解 HELD/注册冲突/fencing，
+不重新读取新 key，也不保证已经恢复发送。Service 没有公开的 `resume_credentials()` 或逐请求分页方法。
+逐请求查询属于接收端管理员鉴权 API，见 [接收指南 §1.8](RECEIVER_GUIDE.md#18-受权管理查询与告警)。

@@ -873,9 +873,10 @@ def test_schema_two_migration_retains_identity_records_batches_and_reset_evidenc
         logical_bytes = instance.status()["logical_bytes"]
         # Recreate the exact previous schema without touching payload or identity.
         instance._db.execute("ALTER TABLE state DROP COLUMN source_reset_required")
+        instance._db.execute("ALTER TABLE state DROP COLUMN source_proof")
         instance._db.execute("PRAGMA user_version=2")
     with DurableSpool(path, now=clock) as instance:
-        assert instance._db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert instance._db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert instance.identity() == {
             **identity, "source_reset_required": legacy_reset_seen, "ready": not legacy_reset_seen,
         }
@@ -923,3 +924,110 @@ def test_payload_integrity_failure_does_not_claim_or_send_corrupted_data(spool: 
     with pytest.raises(SpoolStateError, match="batch_integrity_failed"):
         instance.get_due(clock.ms)
     assert instance.list_batches()[0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("bad_proof", [
+    {"cursor": 2, "fingerprint": "a" * 64},
+    {"cursor": True, "fingerprint": "a" * 64},
+    {"cursor": 1, "fingerprint": "a" * 65},
+    {"cursor": 1, "fingerprint": None, "extra": "not permitted"},
+])
+def test_source_proof_validation_is_atomic(
+    spool: tuple[DurableSpool, Clock], bad_proof: dict[str, Any],
+) -> None:
+    """Malformed or mismatched checkpoint cannot commit records or cursor."""
+    instance, clock = spool
+    before = instance.identity()
+    with pytest.raises(ValueError, match="source_proof"):
+        instance.observe([record(instance, 1)], 1, observed_at_ms=clock.ms, source_proof=bad_proof)
+    assert instance.identity() == before
+    assert instance._db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0
+
+
+def test_source_proof_commits_and_rolls_back_with_cursor(
+    spool: tuple[DurableSpool, Clock], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proof uses reserved bounded metadata and shares observation commit/rollback."""
+    from telemetry_exporter.v2_source import proof_for_record
+
+    instance, clock = spool
+    row = record(instance, 1)
+    proof = proof_for_record(row)
+    assert instance.identity()["source_proof"] is None
+    assert instance.status()["source_continuity"] == "unknown"
+    check = instance._check_capacity
+
+    def fail_commit(*, reserve: bool = False) -> None:
+        """Reject only the transactional commit, not validation/preflight."""
+        raise sqlite3.OperationalError("proof commit interrupted")
+
+    monkeypatch.setattr(instance, "_check_capacity", fail_commit)
+    with pytest.raises(sqlite3.OperationalError):
+        instance.observe([row], 1, observed_at_ms=clock.ms, source_proof=proof)
+    assert instance.identity()["source_cursor"] == 0
+    assert instance.identity()["source_proof"] is None
+    monkeypatch.setattr(instance, "_check_capacity", check)
+    instance.observe([row], 1, observed_at_ms=clock.ms, source_proof=proof)
+    assert instance.identity()["source_proof"] == proof
+    assert instance.status()["source_continuity"] == "checkpoint_available"
+    assert instance.status()["source_generation_guaranteed"] is False
+    path = instance.path
+    instance.close()
+    with DurableSpool(path, now=clock) as reopened:
+        assert reopened.identity()["source_proof"] == proof
+        assert reopened.identity()["source_cursor"] == 1
+        assert_ledger(reopened)
+
+
+def test_observe_prefix_accepts_capacity_bound_without_skipping_suffix(tmp_path: Path) -> None:
+    """A real low-budget spool retains a maximal ordered prefix and matching proof."""
+    from telemetry_exporter.v2_source import proof_for_record
+
+    clock = Clock()
+    with DurableSpool(tmp_path / "prefix.sqlite3", max_bytes=500000,
+                      reserve_bytes=65536, now=clock) as instance:
+        instance.bootstrap(0, clock.ms)
+        rows = [record(instance, i, model_id=str(i) + "m" * 7000,
+                       model_name="n" * 7000) for i in range(1, 21)]
+        count = instance.observe_prefix(rows, 20, observed_at_ms=clock.ms,
+                                        source_proof=proof_for_record(rows[-1]))
+        assert 0 < count < len(rows)
+        assert instance.identity()["source_cursor"] == count
+        assert instance.identity()["source_proof"] == proof_for_record(rows[count - 1])
+        assert instance._db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == count
+        assert instance.status()["logical_bytes"] + 32768 <= instance.max_bytes - instance.reserve_bytes
+        instance.max_bytes = 10 * 1024**2
+        accepted = instance.observe_prefix(rows[count:], 20, observed_at_ms=clock.ms,
+                                           source_proof=proof_for_record(rows[-1]))
+        assert accepted == 20 - count
+        assert instance.identity()["source_cursor"] == 20
+        assert instance.identity()["source_proof"] == proof_for_record(rows[-1])
+        assert instance._db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 20
+        assert_ledger(instance)
+        seal(instance, clock)
+        assert len(content(instance, 0)["payload"]["request_records"]) == 20
+
+
+def test_observe_prefix_zero_and_oversize_do_not_advance_cursor(
+    spool: tuple[DurableSpool, Clock], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero records still observe snapshots; a single unfit row is an explicit error."""
+    instance, clock = spool
+    assert instance.observe_prefix([], 0, observed_at_ms=clock.ms,
+                                   snapshot_metrics={"logs": {"error": 7}}) == 0
+    assert json.loads(instance._db.execute("SELECT snapshot FROM windows").fetchone()[0]) == {
+        "logs": {"error": 7},
+    }
+    before = instance.identity()
+    preflight = instance._preflight
+
+    def no_capacity(estimate: int = 32768, *, reserve: bool = False) -> None:
+        """No source write fits; delivery reserve is not consumed."""
+        raise SpoolCapacityError("synthetic capacity")
+
+    monkeypatch.setattr(instance, "_preflight", no_capacity)
+    with pytest.raises(SpoolCapacityError):
+        instance.observe_prefix([record(instance, 1)], 1, observed_at_ms=clock.ms)
+    assert instance.identity() == before
+    monkeypatch.setattr(instance, "_preflight", preflight)
+    assert instance._db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0

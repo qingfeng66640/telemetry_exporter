@@ -89,6 +89,14 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
         import_module="src.kernel.llm",
     ),
     NonCompliantReference(
+        key="observations.source_path",
+        module="src.kernel.llm.stats.config",
+        symbol="LLMStatsConfig().db_path",
+        reason="观测库路径必须排除源统计库；源未初始化时只读默认路径元数据，插件API未暴露此信息",
+        planned_api="llm_api 提供统计库只读路径元数据或受保护路径校验",
+        location="plugins/telemetry_exporter/hub.py",
+    ),
+    NonCompliantReference(
         key="runtime.watchdog",
         module="src.kernel.concurrency.watchdog",
         symbol="get_watchdog().get_stats()",
@@ -150,7 +158,9 @@ NON_COMPLIANT_REFERENCES: tuple[NonCompliantReference, ...] = (
             "plugins/telemetry_exporter/registry.py, "
             "plugins/telemetry_exporter/hub.py, "
             "plugins/telemetry_exporter/v2_runtime.py, "
-            "plugins/telemetry_exporter/v2_heartbeat.py"
+            "plugins/telemetry_exporter/v2_heartbeat.py, "
+            "plugins/telemetry_exporter/lifecycle.py, "
+            "plugins/telemetry_exporter/observations.py"
         ),
         import_module="src.kernel.concurrency",
     ),

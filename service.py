@@ -56,11 +56,19 @@ class TelemetryService(BaseService):
             )
         return await get_hub().collect_once()
 
+    async def get_observations(
+        self, *, limit: int = 20, cursor: str | None = None, kind: str | None = None,
+    ) -> dict[str, Any]:
+        """按有界页读取独立非计费观测，不与正式用量明细合并。"""
+        if not is_configured():
+            return {"data": [], "meta": {"billing": False, "configured": False}}
+        return await get_hub().read_observations(limit=limit, cursor=cursor, kind=kind)
+
     async def get_status(self) -> dict[str, Any]:
         """返回插件自身运行状态。
 
         Returns:
-            含调度器、注册表与外发器状态的字典
+            含调度器、注册表与可靠投递安全状态的字典
         """
 
         if not is_configured():
@@ -73,7 +81,7 @@ class TelemetryService(BaseService):
                 "interval": hub.scheduler.interval,
             },
             "registry": hub.registry.stats(),
-            "exporter": hub.exporter.status(),
             "delivery": hub.delivery_status(),
+            "observations": hub.observation_status(),
             "http_prefix": hub.http_prefix,
         }

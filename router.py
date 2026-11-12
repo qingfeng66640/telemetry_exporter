@@ -16,7 +16,7 @@
   但仅在核心配置了 ``[http_router].api_keys`` 或插件显式设置
   ``http_server.require_auth = true`` 时才挂——框架的 ``VerifiedDep``
   在密钥列表为空时会**拒绝一切请求**，无条件挂载会让默认部署全部 401。
-* 绝不把带凭据的 URL 或第三方异常原文写入 ``last_error``（见 ``exporter``）。
+* 投递状态只使用可靠运行时的安全缓存，不回显凭据或第三方异常原文。
 """
 
 from __future__ import annotations
@@ -212,15 +212,27 @@ class TelemetryRouter(BaseRouter):
                 "notes": list(hub.compliance_notes) if hub is not None else [],
             }
 
+        @self.app.get("/observations", dependencies=_observation_auth_dependencies())
+        async def read_observations(
+            limit: int = 20, cursor: str | None = None, kind: str | None = None,
+        ) -> dict[str, Any]:
+            """仅鉴权访问独立非计费观测；无核心密钥时同样拒绝访问。"""
+            if not is_configured():
+                return _not_configured()
+            hub = get_hub()
+            if not hub.http_enabled:
+                raise HTTPException(status_code=404, detail="telemetry HTTP endpoints disabled")
+            try:
+                return await hub.read_observations(limit=limit, cursor=cursor, kind=kind)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid observation query") from None
+
         @self.app.get("/health")
         async def read_health() -> dict[str, Any]:
             """返回最小化存活探针。
 
-            刻意**不**返回 ``exporter.status()``：其中的 ``last_error``
-            来自 httpx 异常文案，会内嵌完整外发 URL（例如
-            ``for url 'https://internal.corp/v1/ingest'``）。
-            该端点可能对外可达，泄漏内网端点地址不可接受。
-            需要详细状态请用 ``GET /snapshot``（本地可达场景）。
+            只报告采集与投递任务存活状态，不回显凭据、远端 URL 或异常原文。
+            需要安全缓存中的详细诊断信息请用 ``GET /status``。
 
             本端点仍受 ``http_server.enabled`` 门禁：既然用户显式关闭了
             HTTP 端点，就不应还能通过它读到任何插件状态。
@@ -231,39 +243,26 @@ class TelemetryRouter(BaseRouter):
             hub = get_hub()
             if not hub.http_enabled:
                 raise HTTPException(status_code=404, detail="telemetry HTTP endpoints disabled")
-            if hub.v2_mode:
-                delivery = hub.delivery_status()
-                tasks = delivery.get("tasks", {})
-                running = delivery.get("running", False)
-                return {
-                    "ok": bool(running and tasks.get("seal") and tasks.get("upload")),
-                    "configured": True,
-                    "delivery_mode": "reliable_v2",
-                    "runtime_running": running,
-                    "heartbeat_running": delivery.get("heartbeat", {}).get("running", False),
-                    "snapshot_available": hub.registry.latest() is not None,
-                }
+            delivery = hub.delivery_status()
+            tasks = delivery.get("tasks", {})
+            runtime_running = delivery.get("running", False)
             scheduler = hub.scheduler
-            # 直接给出"停滞"判定，而不是让接收方自己算时间戳差值：
-            # 循环若因 BaseException 死亡，running 会变 False，但仅看 running
-            # 无法区分"配置禁用了定时采集"与"循环已死"。
             last_tick = scheduler.last_tick_at
             age = (time.time() - last_tick) if last_tick is not None else None
             enabled = scheduler.interval > 0
-            # 阈值取 2 倍采集周期 + 5 秒宽限。
-            #
-            # ⚠️ 判定**不能**要求 running=True：循环一旦死亡 running 就是 False，
-            # 而"曾经 tick 过、之后长期没再更新"恰恰是最需要报警的状态。
-            # 早期版本加了 running 条件，导致该场景永远 stale=False（不可达分支）。
-            # 只在"启用了定时采集"的前提下按停滞时间判定；从未采集过
-            # （last_tick 为 None）不算停滞——插件可能刚加载。
-            stale = bool(
-                enabled and age is not None and age > scheduler.interval * 2 + 5
-            )
+            stale = bool(enabled and age is not None and age > scheduler.interval * 2 + 5)
             dead = bool(enabled and last_tick is not None and not scheduler.running)
+            local_ok = not (stale or dead)
+            delivery_ok = bool(
+                runtime_running and tasks.get("seal")
+                and tasks.get("first_send") and tasks.get("retry")
+            )
             return {
-                "ok": not (stale or dead),
+                "ok": delivery_ok if runtime_running else local_ok,
                 "configured": True,
+                "delivery_mode": "reliable_v2",
+                "runtime_running": runtime_running,
+                "heartbeat_running": delivery.get("heartbeat", {}).get("running", False),
                 "scheduler_running": scheduler.running,
                 "scheduler_enabled": enabled,
                 "scheduler_last_tick_at": last_tick,
@@ -275,11 +274,7 @@ class TelemetryRouter(BaseRouter):
 
         @self.app.get("/status", dependencies=protected)
         async def read_status() -> dict[str, Any]:
-            """返回详细运行状态（含外发器状态与错误）。
-
-            与 ``/health`` 分开：本端点会回显 ``exporter.status()``，
-            其 ``last_error`` 可能包含外发 URL，属于敏感诊断信息。
-            """
+            """返回本地采集统计与可靠投递的安全缓存状态，不查询 Spool。"""
 
             if not is_configured():
                 return _not_configured()
@@ -292,10 +287,20 @@ class TelemetryRouter(BaseRouter):
                     "interval": hub.scheduler.interval,
                 },
                 "registry": hub.registry.stats(),
-                "exporter": hub.exporter.status(),
                 "delivery": hub.delivery_status(),
+                "observations": hub.observation_status(),
                 "http_prefix": hub.http_prefix,
             }
+
+
+def _observation_auth_dependencies() -> list[Any]:
+    """新增明细面必须fail-closed，不沿用旧快照无密钥时开放的兼容行为。"""
+    try:
+        from src.core.utils.security import VerifiedDep
+
+        return [VerifiedDep]
+    except Exception:
+        return [_AlwaysDeny()]
 
 
 def _auth_dependencies() -> list[Any]:
