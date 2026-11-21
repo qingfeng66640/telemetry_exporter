@@ -8,7 +8,7 @@ from __future__ import annotations
 from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.base import BasePlugin, register_plugin
 
-from .command import TelemetryCommand
+from .command import TelemetryCommand, TelemetryReplyContext
 from .config import TelemetryExporterConfig
 from .hub import configure, get_hub, is_configured, reset
 from .router import TelemetryRouter
@@ -59,6 +59,7 @@ class TelemetryExporterPlugin(BasePlugin):
         return [
             TelemetryService,
             TelemetryRouter,
+            TelemetryReplyContext,
             TelemetryCommand,
         ]
 

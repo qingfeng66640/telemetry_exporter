@@ -21,7 +21,7 @@
 - 插件版本（manifest）：1.0.0
 - 本地快照 `schema_version`：1.1.0（仅本地运维快照）
 - 可靠模式 `protocol`：`telemetry-batch/2`（不是把旧 schema 改为 2；插件 manifest 版本不变）
-- 组件签名：`telemetry_exporter:service:telemetry`、`telemetry_exporter:router:telemetry_api`、`telemetry_exporter:command:telemetry`
+- 组件签名：`telemetry_exporter:service:telemetry`、`telemetry_exporter:router:telemetry_api`、`telemetry_exporter:command:telemetry`、`telemetry_exporter:event_handler:telemetry_reply_context`（按可信入站适配器回复命令）
 - 最低核心版本：1.0.0
 - Python 依赖：`httpx>=0.27.0`
 

@@ -197,6 +197,8 @@ async def test_local_router_service_and_command_keep_snapshot_and_status_contrac
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """All six local API endpoints and component entrypoints survive v1 removal."""
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(command_module.send_api, "send_text", sender)
     config = local_config(tmp_path)
     config.http_server.prefix = "/local-custom"
     hub = TelemetryHub(config)
@@ -235,6 +237,9 @@ async def test_local_router_service_and_command_keep_snapshot_and_status_contrac
         assert (await command.execute("collect"))[0]
         assert (await command.execute("compliance"))[0]
         assert (await command.execute("retry-delivery"))[0] is False
+        assert sender.await_count == 4
+        assert all(call.kwargs == {"stream_id": "local-chat-stream", "reply_to": None}
+                   for call in sender.await_args_list)
     finally:
         await hub.stop()
 
@@ -244,6 +249,8 @@ async def test_retry_delivery_command_only_delegates_current_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool,
 ) -> None:
     """The renamed command never resets history or constructs a replacement writer."""
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(command_module.send_api, "send_text", sender)
     hub = TelemetryHub(local_config(tmp_path))
     hub.registry.store({"marker": "retained"})
     resume = Mock(return_value=resumed)
@@ -261,3 +268,4 @@ async def test_retry_delivery_command_only_delegates_current_credentials(
     assert hub._v2_runtime is runtime
     assert hub.registry.latest() == {"marker": "retained"}
     assert json.loads(text.split("\n", 1)[1])["mode"] == "reliable_v2"
+    sender.assert_awaited_once_with(text, stream_id="chat-stream", reply_to=None)
