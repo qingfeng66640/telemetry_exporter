@@ -32,22 +32,32 @@ from .v2_codec import (
     sha256_bytes,
     validate_content,
 )
+from .v2_recovery import (
+    COMPATIBILITY_CODES, ERROR_CATEGORIES, RECOVERY_LIMIT, RECOVERY_MIN_MS,
+    recovery_delay_ms, validate_recovery_batch,
+)
 
 _WINDOW_MS = WINDOW_SECONDS * 1000
 _MAX_INTEGER = 2**53 - 1
 _BUSY_TIMEOUT_MS = 2000
-_METADATA_BYTES = 4096  # Includes a reserved, at most 1 KiB source checkpoint.
+_METADATA_BYTES = 4096  # Includes the <=1 KiB checkpoint and bounded registration metadata.
 _RECORD_BYTES = 192
 _OPEN_WINDOW_BYTES = 4096  # Reserve the envelope before accepting its records.
 _SEALED_WINDOW_BYTES = 192
-_BATCH_BYTES = 640
+_BATCH_BYTES = 1024  # Includes bounded recovery metadata and its partial indexes.
 _WRITE_MARGIN = 32 * 1024
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _BATCH_COLUMNS = (
     "seq,batch_id,window_start,window_end,payload_sha256,content_size,status,"
     "attempts,created_at_ms,first_attempt_at_ms,last_attempt_at_ms,next_retry_at_ms,"
-    "error_code,acked_at_ms"
+    "error_code,acked_at_ms,error_category,http_status,recovery_kind,recovery_state,"
+    "recovery_attempts,next_recovery_at_ms,recovery_reason"
 )
+_LEGACY_RECOVERY_AT = """CASE WHEN status='held' AND error_code='http_422'
+    AND error_category IS NULL AND (http_status IS NULL OR http_status=422) THEN
+      CASE WHEN recovery_kind IS NULL AND recovery_state IS NULL THEN 0
+           WHEN recovery_kind='legacy' AND recovery_state='waiting' THEN next_recovery_at_ms END
+    END"""
 _RECEIPT_KEYS = frozenset({
     "protocol", "stream_id", "seq", "batch_id", "payload_sha256", "status",
     "ordering_state", "applied_through_seq", "missing_expected_seq",
@@ -297,7 +307,7 @@ class DurableSpool:
     def _validate_database(self) -> None:
         """Migrate v2/v3 metadata only; never rewrite frozen batches or identities."""
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (2, 3, 4):
+        if version not in (2, 3, 4, 5):
             raise SpoolStateError("unsupported_spool_schema")
         if self._db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise SpoolStateError("spool_integrity_failed")
@@ -342,10 +352,119 @@ class DurableSpool:
                 self._db.execute("ALTER TABLE state ADD COLUMN source_proof BLOB")
                 self._db.execute("PRAGMA user_version=4")
             state = self._state()
+        if version < 5:
+            self._migrate_recovery()
+        self._ensure_registration_schema()
         if state["source_proof"] is not None:
             if len(state["source_proof"]) > 1024:
                 raise SpoolStateError("source_proof_too_large")
             self._encode_source_proof(json.loads(state["source_proof"]), state["source_cursor"])
+
+    def _migrate_recovery(self) -> None:
+        """Schema 5 adds bounded metadata only; original identities/hashes/bytes stay intact."""
+        self._preflight(reserve=True)
+        with self._transaction():
+            for definition in (
+                "error_category TEXT", "http_status INTEGER", "recovery_kind TEXT",
+                "recovery_state TEXT", "recovery_attempts INTEGER NOT NULL DEFAULT 0",
+                "next_recovery_at_ms INTEGER", "recovery_reason TEXT",
+            ):
+                self._db.execute("ALTER TABLE batches ADD COLUMN " + definition)
+            self._db.execute("ALTER TABLE state ADD COLUMN recovery_gate_at_ms INTEGER NOT NULL DEFAULT 0")
+            self._db.execute("ALTER TABLE state ADD COLUMN last_failure BLOB")
+            self._db.execute("UPDATE batches SET logical_bytes=logical_bytes+384")
+            self._db.execute(
+                "CREATE INDEX batches_recovery ON batches(recovery_kind,recovery_state,"
+                "next_recovery_at_ms,seq) WHERE status='held'"
+            )
+            self._db.execute(
+                "CREATE INDEX batches_legacy_held ON batches(error_code,error_category,"
+                "recovery_kind,seq) WHERE status='held'"
+            )
+            self._db.execute("PRAGMA user_version=5")
+            self._check_capacity(reserve=True)
+
+    def _ensure_registration_schema(self) -> None:
+        """Complete schema-5 metadata for both fresh spools and earlier schema-5 candidates."""
+        definitions = {
+            "registration_state": "TEXT NOT NULL DEFAULT 'ready'",
+            "registration_attempts": "INTEGER NOT NULL DEFAULT 0",
+            "registration_next_retry_at_ms": "INTEGER NOT NULL DEFAULT 0",
+            "registration_error_code": "TEXT", "registration_error_category": "TEXT",
+            "registration_http_status": "INTEGER",
+        }
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(state)")}
+        missing = set(definitions) - columns
+        if missing and missing != set(definitions):
+            raise SpoolStateError("incomplete_registration_schema")
+        if missing:
+            self._preflight(reserve=True)
+            with self._transaction():
+                for column, definition in definitions.items():
+                    self._db.execute(f"ALTER TABLE state ADD COLUMN {column} {definition}")
+                self._check_capacity(reserve=True)
+
+    @staticmethod
+    def _registration_metadata(state: sqlite3.Row) -> dict[str, Any]:
+        """Expose bounded control-plane state without writer, owner or source identity."""
+        return {key: state["registration_" + key] for key in (
+            "state", "attempts", "next_retry_at_ms", "error_code", "error_category", "http_status",
+        )}
+
+    def reserve_registration(self, now_ms: int, *, resume_auth: bool = False) -> int | None:
+        """Persist a single registration generation and conservative deadline before networking."""
+        _integer(now_ms, "now_ms")
+        with self._mutex:
+            state = self._state()
+            if (state["anchor"] is None or state["registration_state"] in ("held", "fenced")
+                    or (state["registration_state"] == "auth" and not resume_auth)
+                    or now_ms < state["registration_next_retry_at_ms"]):
+                return None
+            attempt = _integer(state["registration_attempts"] + 1, "registration_attempts", 1)
+            deadline = min(_MAX_INTEGER, now_ms + recovery_delay_ms(attempt))
+            self._preflight(reserve=True)
+            with self._transaction():
+                self._db.execute(
+                    "UPDATE state SET registration_state='checking',registration_attempts=?,"
+                    "registration_next_retry_at_ms=? WHERE singleton=1", (attempt, deadline),
+                )
+                self._check_capacity(reserve=True)
+            return attempt
+
+    def finish_registration(
+        self, attempt: int, *, outcome: str, next_retry_at_ms: int,
+        error_code: str | None = None, error_category: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        """CAS the reserved generation; only explicit credential retry may leave an auth pause."""
+        _integer(attempt, "registration_attempt", 1)
+        _integer(next_retry_at_ms, "next_retry_at_ms")
+        if outcome not in ("ready", "compatibility", "retry", "auth", "fenced", "held"):
+            raise ValueError("registration_outcome")
+        if error_code is not None:
+            _reasons([error_code])
+        if error_category is not None and error_category not in ERROR_CATEGORIES:
+            raise ValueError("error_category")
+        if http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599):
+            raise ValueError("http_status")
+        if outcome == "compatibility" and (error_category != "compatibility" or error_code not in COMPATIBILITY_CODES):
+            raise ValueError("registration_compatibility")
+        with self._mutex:
+            state = self._state()
+            if state["registration_state"] != "checking" or state["registration_attempts"] != attempt:
+                return
+            if outcome == "compatibility":
+                next_retry_at_ms = max(next_retry_at_ms, state["registration_next_retry_at_ms"])
+            self._preflight(reserve=True)
+            with self._transaction():
+                self._db.execute(
+                    "UPDATE state SET registration_state=?,registration_attempts=?,registration_next_retry_at_ms=?,"
+                    "registration_error_code=?,registration_error_category=?,registration_http_status=? "
+                    "WHERE singleton=1 AND registration_state='checking' AND registration_attempts=?",
+                    (outcome, 0 if outcome == "ready" else attempt, next_retry_at_ms,
+                     error_code, error_category, http_status, attempt),
+                )
+                self._check_capacity(reserve=True)
 
     def _recover(self) -> None:
         """Restore unconfirmed sends and mark open coverage as interrupted."""
@@ -870,6 +989,8 @@ class DurableSpool:
             "seq", "batch_id", "window_start", "window_end", "payload_sha256",
             "content_size", "status", "attempts", "created_at_ms", "first_attempt_at_ms",
             "last_attempt_at_ms", "next_retry_at_ms", "error_code", "acked_at_ms",
+            "error_category", "http_status", "recovery_kind", "recovery_state",
+            "recovery_attempts", "next_recovery_at_ms", "recovery_reason",
         )
         return {"protocol": PROTOCOL, "stream_id": state["stream_id"],
                 **{key: row[key] for key in keys}}
@@ -954,6 +1075,7 @@ class DurableSpool:
     def record_attempt(
         self, batch_id: str, *, now_ms: int, next_retry_at_ms: int,
         error_code: str | None, held: bool = False, expected_attempt: int | None = None,
+        error_category: str | None = None, http_status: int | None = None,
     ) -> None:
         """CAS one claim; old or already settled attempts are harmless no-ops.
 
@@ -964,13 +1086,18 @@ class DurableSpool:
         _integer(next_retry_at_ms, "next_retry_at_ms")
         if error_code is not None:
             _reasons([error_code])
+        if error_category is not None and error_category not in ERROR_CATEGORIES:
+            raise ValueError("error_category")
+        if http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599):
+            raise ValueError("http_status")
         if type(held) is not bool:
             raise ValueError("held")
         if expected_attempt is not None:
             _integer(expected_attempt, "expected_attempt", 1)
         with self._mutex:
             row = self._db.execute(
-                "SELECT status,attempts FROM batches WHERE batch_id=?", (batch_id,),
+                "SELECT status,attempts,seq,recovery_kind,recovery_attempts,next_recovery_at_ms,next_retry_at_ms "
+                "FROM batches WHERE batch_id=?", (batch_id,),
             ).fetchone()
             if row is None:
                 raise SpoolStateError("batch_not_found")
@@ -992,6 +1119,154 @@ class DurableSpool:
                     ("held" if held else "pending", next_retry_at_ms, error_code, now_ms,
                      batch_id, row["attempts"]),
                 )
+                self._db.execute(
+                    "UPDATE batches SET error_category=?,http_status=? WHERE batch_id=?",
+                    (error_category, http_status, batch_id),
+                )
+                if error_code is not None:
+                    failure = {"code": error_code, "category": error_category,
+                               "http_status": http_status, "at_ms": now_ms, "seq": row["seq"]}
+                    self._db.execute("UPDATE state SET last_failure=? WHERE singleton=1",
+                                     (canonical_bytes(failure),))
+                if held:
+                    compatibility = error_category == "compatibility" and error_code in COMPATIBILITY_CODES
+                    legacy = (error_category is None and error_code == "http_422"
+                              and row["recovery_kind"] is None)
+                    next_check = max(row["next_recovery_at_ms"] or 0, row["next_retry_at_ms"],
+                                     next_retry_at_ms, now_ms + recovery_delay_ms(row["recovery_attempts"] + 1))
+                    self._db.execute(
+                        "UPDATE batches SET recovery_kind=?,recovery_state=?,"
+                        "next_recovery_at_ms=?,recovery_reason=? WHERE batch_id=?",
+                        ("compatibility" if compatibility else row["recovery_kind"],
+                         "waiting" if compatibility else None if legacy else "stopped",
+                         next_check if compatibility else None, error_code, batch_id),
+                    )
+
+    def reserve_recovery(
+        self, now_ms: int, *, limit: int = 1, legacy: bool = False, head_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Reserve bounded probes; automatic legacy recovery may only touch the unacked head."""
+        _integer(now_ms, "now_ms")
+        _integer(limit, "limit", 1)
+        if (limit > RECOVERY_LIMIT or type(legacy) is not bool or type(head_only) is not bool
+                or (head_only and (not legacy or limit != 1))):
+            raise ValueError("recovery_limit")
+        with self._mutex:
+            state = self._state()
+            if (state["source_reset_required"] or state["anchor"] is None
+                    or state["recovery_gate_at_ms"] > now_ms):
+                return []
+            condition = (
+                f"({_LEGACY_RECOVERY_AT})<=?" if legacy else
+                "recovery_kind='compatibility' AND recovery_state='waiting' "
+                "AND next_recovery_at_ms<=? AND next_retry_at_ms<=?"
+            )
+            if head_only:
+                condition += " AND seq=(SELECT seq FROM batches WHERE status!='acked' ORDER BY seq LIMIT 1)"
+            bounds = (now_ms, limit) if legacy else (now_ms, now_ms, limit)
+            rows = self._db.execute(
+                f"SELECT {_BATCH_COLUMNS} FROM batches WHERE status='held' AND " + condition
+                + " ORDER BY seq LIMIT ?", bounds,
+            ).fetchall()
+            if not rows:
+                return []
+            self._preflight(reserve=True)
+            tickets = []
+            byte_budget = MAX_BATCH_BYTES
+            with self._transaction():
+                for row in rows:
+                    # At most one maximum-size payload in aggregate per recovery pass.
+                    if row["content_size"] <= MAX_BATCH_BYTES:
+                        if row["content_size"] > byte_budget:
+                            break
+                        byte_budget -= row["content_size"]
+                    attempt = row["recovery_attempts"] + 1
+                    self._db.execute(
+                        "UPDATE batches SET recovery_kind=?,recovery_state='waiting',"
+                        "recovery_attempts=?,next_recovery_at_ms=?,recovery_reason='check_reserved' "
+                        "WHERE seq=? AND status='held' AND recovery_attempts=?",
+                        ("legacy" if legacy else "compatibility", attempt,
+                         now_ms + recovery_delay_ms(attempt), row["seq"], row["recovery_attempts"]),
+                    )
+                    tickets.append({**self._batch_metadata(row, state), "recovery_attempts": attempt})
+                self._db.execute("UPDATE state SET recovery_gate_at_ms=? WHERE singleton=1",
+                                 (now_ms + RECOVERY_MIN_MS,))
+                self._check_capacity(reserve=True)
+            return tickets
+
+    def defer_recovery(self, tickets: list[dict[str, Any]], not_before_ms: int) -> None:
+        """Persist a server Retry-After floor globally and for this bounded reservation group."""
+        _integer(not_before_ms, "not_before_ms")
+        if not 1 <= len(tickets) <= RECOVERY_LIMIT:
+            raise ValueError("recovery_limit")
+        with self._mutex:
+            self._preflight(reserve=True)
+            with self._transaction():
+                # The endpoint cooldown still applies if an ACK settled a ticket during HTTP.
+                self._db.execute(
+                    "UPDATE state SET recovery_gate_at_ms=MAX(recovery_gate_at_ms,?) WHERE singleton=1",
+                    (not_before_ms,),
+                )
+                for ticket in tickets:
+                    self._db.execute(
+                        "UPDATE batches SET next_recovery_at_ms=MAX(next_recovery_at_ms,?) "
+                        "WHERE batch_id=? AND payload_sha256=? AND status='held' "
+                        "AND recovery_state='waiting' AND attempts=? AND recovery_attempts=?",
+                        (not_before_ms, ticket["batch_id"], ticket["payload_sha256"],
+                         ticket["attempts"], ticket["recovery_attempts"]),
+                    )
+                self._check_capacity(reserve=True)
+
+    def _recovery_matches(self, ticket: dict[str, Any]) -> bool:
+        """CAS identity includes both upload and recovery generations, excluding settled rows."""
+        return self._db.execute(
+            "SELECT 1 FROM batches WHERE batch_id=? AND payload_sha256=? AND status='held' "
+            "AND recovery_state='waiting' AND attempts=? AND recovery_attempts=?",
+            (ticket["batch_id"], ticket["payload_sha256"], ticket["attempts"], ticket["recovery_attempts"]),
+        ).fetchone() is not None
+
+    def recovery_requirements(self, ticket: dict[str, Any]) -> dict[str, int] | None:
+        """Read only a reserved row, validating hash/schema/identity off the event loop."""
+        with self._mutex:
+            if not self._recovery_matches(ticket):
+                return None
+            actual_size = self._db.execute("SELECT length(content) FROM batches WHERE batch_id=?",
+                                           (ticket["batch_id"],)).fetchone()[0]
+            if actual_size != ticket["content_size"] or not 0 < actual_size <= MAX_BATCH_BYTES:
+                raise ValueError("local_batch_invalid")
+            raw = self._db.execute("SELECT content FROM batches WHERE batch_id=?",
+                                   (ticket["batch_id"],)).fetchone()[0]
+            try:
+                return validate_recovery_batch({**ticket, "content_bytes": bytes(raw)}, self.identity())
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                raise ValueError("local_batch_invalid") from None
+
+    def finish_recovery(
+        self, ticket: dict[str, Any], now_ms: int, *, schedule: bool = False,
+        reason: str = "capabilities_ready", compatibility: bool = False, terminal: bool = False,
+    ) -> bool:
+        """Schedule unchanged bytes by CAS; this operation never ACKs or owns an upload."""
+        _integer(now_ms, "now_ms")
+        _reasons([reason])
+        if any(type(flag) is not bool for flag in (schedule, compatibility, terminal)):
+            raise ValueError("recovery_outcome")
+        with self._mutex:
+            if not self._recovery_matches(ticket):
+                return False
+            self._preflight(reserve=True)
+            with self._transaction():
+                self._db.execute(
+                    "UPDATE batches SET status=?,recovery_state=?,recovery_reason=?,"
+                    "recovery_kind=CASE WHEN ? THEN 'compatibility' ELSE recovery_kind END,"
+                    "next_recovery_at_ms=CASE WHEN ? THEN NULL ELSE next_recovery_at_ms END,"
+                    "next_retry_at_ms=CASE WHEN ? THEN MAX(next_retry_at_ms,?) ELSE next_retry_at_ms END "
+                    "WHERE batch_id=? AND status='held' AND attempts=? AND recovery_attempts=?",
+                    ("pending" if schedule else "held", "scheduled" if schedule else "stopped" if terminal else "waiting",
+                     reason, int(compatibility), int(terminal), int(schedule), now_ms,
+                     ticket["batch_id"], ticket["attempts"], ticket["recovery_attempts"]),
+                )
+                self._check_capacity(reserve=True)
+            return True
 
     @staticmethod
     def _valid_receipt(receipt: dict[str, Any]) -> bool:
@@ -1036,6 +1311,7 @@ class DurableSpool:
                 encoded = canonical_bytes(receipt)
                 self._db.execute(
                     """UPDATE batches SET status='acked',content=NULL,error_code=NULL,
+                       recovery_state='completed',next_recovery_at_ms=NULL,
                        acked_at_ms=COALESCE(acked_at_ms,?),receipt=?,logical_bytes=? WHERE batch_id=?""",
                     (self._wall_ms(), encoded, _BATCH_BYTES + len(encoded), receipt["batch_id"]),
                 )
@@ -1076,6 +1352,28 @@ class DurableSpool:
                    SUM(status='inflight' AND attempts>1) AS retry_inflight
                    FROM batches WHERE status!='acked'"""
             ).fetchone()
+            blocker = self._db.execute(
+                f"SELECT seq,status,error_code,recovery_reason,({_LEGACY_RECOVERY_AT}) AS legacy_at "
+                "FROM batches WHERE status!='acked' ORDER BY seq LIMIT 1",
+            ).fetchone()
+            legacy_at = None if blocker is None else blocker["legacy_at"]
+            if legacy_at is not None:
+                legacy_at = max(legacy_at, state["recovery_gate_at_ms"])
+            recovery_at = self._db.execute(
+                "SELECT MIN(CASE WHEN recovery_kind='compatibility' AND recovery_state='waiting' "
+                f"THEN MAX(next_recovery_at_ms,next_retry_at_ms) ELSE ({_LEGACY_RECOVERY_AT}) END) "
+                "FROM batches WHERE status='held'",
+            ).fetchone()[0]
+            if recovery_at is not None:
+                recovery_at = max(recovery_at, state["recovery_gate_at_ms"])
+            registration = self._registration_metadata(state)
+            if registration["state"] in ("checking", "compatibility", "retry"):
+                deadline = registration["next_retry_at_ms"]
+                recovery_at = deadline if recovery_at is None else min(recovery_at, deadline)
+            stored = self._db.execute(
+                "SELECT COUNT(*),COALESCE(SUM(seq<=?),0) FROM batches WHERE status='acked'",
+                (state["applied_through_seq"],),
+            ).fetchone()
             last = state["last_observed_at_ms"]
             last_end = None if last is None else (last // _WINDOW_MS + 1) * WINDOW_SECONDS
             return {
@@ -1090,12 +1388,24 @@ class DurableSpool:
                 "outbox_batches": counts["count"], "outbox_bytes": counts["bytes"],
                 "oldest_unacked_at_ms": counts["oldest"],
                 "held_batches": counts["held"] or 0, "inflight_batches": counts["inflight"] or 0,
+                "pending_batches": (counts["first_send_pending"] or 0) + (counts["retry_pending"] or 0),
+                "stored_batches": stored[0], "applied_batches": stored[1],
+                "stored_waiting_apply_batches": stored[0] - stored[1],
+                "earliest_blocking_seq": None if blocker is None else blocker["seq"],
+                "earliest_blocking_reason": None if blocker is None else blocker["error_code"] or blocker["status"],
+                "earliest_blocking_recovery_reason": None if blocker is None else blocker["recovery_reason"],
+                "next_automatic_legacy_recovery_at_ms": legacy_at,
+                "last_failure": None if state["last_failure"] is None else json.loads(state["last_failure"]),
+                "next_recovery_at_ms": recovery_at, "registration": registration,
                 "first_send_pending_batches": counts["first_send_pending"] or 0,
                 "retry_pending_batches": counts["retry_pending"] or 0,
                 "first_send_inflight_batches": counts["first_send_inflight"] or 0,
                 "retry_inflight_batches": counts["retry_inflight"] or 0,
                 "last_observed_window_end": last_end,
                 "applied_through_seq": state["applied_through_seq"],
+                "last_observed_applied_through_seq": state["applied_through_seq"],
+                "applied_watermark_source": "last_durable_receipt",
+                "applied_watermark_freshness": "unknown",
                 "logical_bytes": state["logical_bytes"], "physical_bytes": self._physical_bytes(),
                 "max_bytes": self.max_bytes, "reserve_bytes": self.reserve_bytes,
                 "overcapacity": self._capacity_blocked or (

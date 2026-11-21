@@ -171,7 +171,7 @@ async def test_registration_retries_keep_same_writer_and_do_not_reclaim_fenced()
         await transport.register(IDENTITY)
         assert bodies[0] == bodies[1]
         fenced = True
-        with pytest.raises(DeliveryError, match="server_fenced"):
+        with pytest.raises(DeliveryError, match="writer_fenced"):
             await transport.register(IDENTITY)
         with pytest.raises(DeliveryError, match="server_fenced"):
             await transport.register(IDENTITY)

@@ -213,7 +213,7 @@ async def test_local_router_service_and_command_keep_snapshot_and_status_contrac
     service = service_module.TelemetryService(plugin=plugin)
     command = command_module.TelemetryCommand(plugin=plugin, stream_id="local-chat-stream")
     assert router.get_route_path() == "/local-custom"
-    assert set(command._root.children) == {"collect", "compliance", "retry-delivery"}
+    assert set(command._root.children) == {"collect", "compliance", "retry-delivery", "recover-held"}
     try:
         await hub.start()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=router.app), base_url="http://test") as client:

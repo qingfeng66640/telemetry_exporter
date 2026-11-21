@@ -373,7 +373,7 @@ TOML 中**必须加引号**：`prefix = "/telemetry"`（不加引号会被解析
 - 数据以 v2 已观察请求明细为唯一用量真源；聚合从同一集合计算，不能再将明细与聚合相加。
   `records_complete` 不等于源完整；仍须检查 coverage。安全快照只取 runtime/streams/logs/plugins/events/instance
   与 `llm.summary` 的白名单字段，不发送本地 delta/recent/分组，也不以窗口 summary 补计用量。
-- `request_name` 转义后最多 256 字符；模型 ID/name 原样最多65536 Unicode字符，超过旧边界需接收端 `model_identity_max_chars` 能力支持，不支持则保留并退避，不重写已冻结批。供应商 base URL、源聊天流 ID、prompt、response、日志正文和 API key 不进入 payload。
+- `request_name` 转义后最多 256 字符；模型 ID/name 原样最多65536 Unicode字符，超过旧边界需接收端 `batch_features` 中的 `model_identity_extended` 及 `model_identity_max_chars` 支持；日志 epoch 需 `log_counter_identity`。缺能力则保留为可恢复 HELD 并持久退避复查，不重写已冻结批。供应商 base URL、源聊天流 ID、prompt、response、日志正文和 API key 不进入 payload。
 - 小批单请求上限 1 MiB，片大小上限 256 KiB，最多 256 片，冻结批上限 64 MiB；协商限制只能取更小值。上传失败重发相同冻结内容，只有 HTTP 200/201 且匹配的整批 `stored` / `already_stored` ACK 才回收。
 - 切换后旧服务器表不参与统计，也不自动删现有 DB；不要删除客户端 Spool 或服务器数据库来“复位”。
   `/telemetry retry-delivery` 只重试当前已加载凭据，不解除 HELD/fencing，也不强制立即上传。

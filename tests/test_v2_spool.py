@@ -872,11 +872,14 @@ def test_schema_two_migration_retains_identity_records_batches_and_reset_evidenc
         identity = instance.identity()
         logical_bytes = instance.status()["logical_bytes"]
         # Recreate the exact previous schema without touching payload or identity.
+        from test_v2_held_recovery import remove_recovery_schema
+
+        remove_recovery_schema(instance._db)
         instance._db.execute("ALTER TABLE state DROP COLUMN source_reset_required")
         instance._db.execute("ALTER TABLE state DROP COLUMN source_proof")
         instance._db.execute("PRAGMA user_version=2")
     with DurableSpool(path, now=clock) as instance:
-        assert instance._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert instance._db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert instance.identity() == {
             **identity, "source_reset_required": legacy_reset_seen, "ready": not legacy_reset_seen,
         }

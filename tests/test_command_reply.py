@@ -48,6 +48,8 @@ def command_env(
             },
         }),
         resume_v2_credentials=Mock(return_value=True),
+        recover_v2_held=AsyncMock(return_value={"checked": 1, "scheduled": 1, "still_held": 0,
+                                              "reasons": {"scheduled": 1}, "next_recovery_at_ms": None}),
     )
     sender = AsyncMock(return_value=True)
     monkeypatch.setattr(send_api, "send_text", sender)
@@ -59,7 +61,7 @@ def command_env(
     return command, hub, sender
 
 
-@pytest.mark.parametrize("route", ["", "collect", "compliance", "retry-delivery"])
+@pytest.mark.parametrize("route", ["", "collect", "compliance", "retry-delivery", "recover-held"])
 async def test_each_command_sends_exactly_its_returned_text(
     command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
     route: str,
@@ -75,7 +77,7 @@ async def test_each_command_sends_exactly_its_returned_text(
         hub.resume_v2_credentials.assert_not_called()
 
 
-@pytest.mark.parametrize("route", ["", "collect", "retry-delivery"])
+@pytest.mark.parametrize("route", ["", "collect", "retry-delivery", "recover-held"])
 async def test_missing_config_is_also_replied_without_touching_hub(
     command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
     monkeypatch: pytest.MonkeyPatch, route: str,
@@ -127,7 +129,7 @@ async def test_rejected_credential_resume_is_replied_without_changing_result(
     sender.assert_awaited_once_with(text, stream_id="current-chat", reply_to="trigger-message")
 
 
-@pytest.mark.parametrize("route", ["", "collect", "compliance", "retry-delivery"])
+@pytest.mark.parametrize("route", ["", "collect", "compliance", "retry-delivery", "recover-held"])
 @pytest.mark.parametrize("failure", ["false", "exception"])
 async def test_send_failure_is_not_reported_as_command_success(
     command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
@@ -210,6 +212,57 @@ def test_manifest_declares_the_new_send_api_dependency() -> None:
     manifest = json.loads(Path(command_module.__file__).with_name("manifest.json").read_text(encoding="utf-8"))
     assert manifest["api_version"]["send_api"] == "1.0.0"
     assert manifest["version"] == manifest["min_core_version"] == "1.0.0"
+
+
+@pytest.mark.parametrize("limit", ["0", "51", "-1", "abc", "1.5", "9999999999999999999", "1 extra", "'50' ''", "2 3 4"])
+async def test_recovery_invalid_limit_is_replied(
+    command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock], limit: str,
+) -> None:
+    """Invalid recovery parameters are handled inside the route so the user actually hears the error."""
+    command, hub, sender = command_env
+    success, text = await command.execute("recover-held " + limit)
+    assert not success and "1–50" in text
+    hub.recover_v2_held.assert_not_awaited()
+    sender.assert_awaited_once_with(text, stream_id="current-chat", reply_to="trigger-message")
+
+
+@pytest.mark.parametrize("route", ["recover-held '1", 'recover-held "1', '"recover-held" 1 tail'])
+async def test_malformed_recovery_replies_once_without_any_hub_access(
+    command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch, route: str,
+) -> None:
+    """Quoting the route cannot bypass arity checks; unclosed quotes need an actual reply."""
+    command, _, sender = command_env
+    getter = Mock(side_effect=AssertionError("no command may run"))
+    monkeypatch.setattr(command_module, "get_hub", getter)
+    success, text = await command.execute(route)
+    assert not success and ("参数解析错误" in text or "用法" in text)
+    getter.assert_not_called()
+    sender.assert_awaited_once_with(text, stream_id="current-chat", reply_to="trigger-message")
+
+
+async def test_recovery_default_and_explicit_limit_do_not_resume_credentials(
+    command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
+) -> None:
+    """Scheduling remains distinct from stored/applied and never invokes credential retry."""
+    command, hub, sender = command_env
+    for route, limit in (("recover-held", 20), ("recover-held 1", 1), ("recover-held 50", 50)):
+        success, text = await command.execute(route)
+        assert success and "不是 stored/applied" in text
+        hub.recover_v2_held.assert_awaited_with(limit)
+        assert sender.await_args.args[0] == text
+    hub.resume_v2_credentials.assert_not_called()
+
+
+async def test_recovery_failure_replies_without_secret_exception_text(
+    command_env: tuple[command_module.TelemetryCommand, SimpleNamespace, AsyncMock],
+) -> None:
+    """A local recovery failure is visible without exposing paths, response bodies or credentials."""
+    command, hub, sender = command_env
+    hub.recover_v2_held.side_effect = RuntimeError("private-recovery-token")
+    success, text = await command.execute("recover-held")
+    assert not success and "RuntimeError" in text and "private-recovery-token" not in text
+    sender.assert_awaited_once_with(text, stream_id="current-chat", reply_to="trigger-message")
 
 
 @pytest.fixture()
@@ -325,14 +378,13 @@ async def test_first_command_creates_context_before_the_real_send_api(
     monkeypatch.setattr(command_manager, "get_plugin_manager", lambda: SimpleNamespace(get_plugin=lambda _: reply_stack.plugin))
 
     incoming = Message(
-        message_id="first-command", content="/telemetry", platform="qq",
+        message_id="first-command", content="/telemetry recover-held 1 extra", platform="qq",
         chat_type=chat_type, stream_id="fresh-chat", sender_id="actual-user", group_id="actual-group",
         adapter_signature=ADAPTER_A,  # Forged envelope extra; both adapters are live on qq.
     )
     receiver = MessageReceiver(converter=SimpleNamespace(envelope_to_message=AsyncMock(return_value=incoming)))
     monkeypatch.setattr(receiver, "_update_person_info", AsyncMock())
     monkeypatch.setattr(receiver, "_get_event_manager", lambda: events)
-    monkeypatch.setattr(command_module, "is_configured", lambda: False)
     assert reply_stack.infos == {} and reply_stack.persons == {}
     await receiver._handle_message({}, ADAPTER_B)
     assert incoming not in command_module._inbound_adapters
@@ -342,7 +394,7 @@ async def test_first_command_creates_context_before_the_real_send_api(
     outgoing = reply_stack.transport.await_args.args[0]
     assert outgoing.platform == incoming.platform and outgoing.stream_id == incoming.stream_id
     assert outgoing.chat_type == chat_type and outgoing.reply_to == incoming.message_id
-    assert "配置未加载成功" in outgoing.content and outgoing.sender_id == ADAPTER_B
+    assert "1–50" in outgoing.content and outgoing.sender_id == ADAPTER_B
     assert reply_stack.transport.await_args.kwargs["adapter_signature"] == ADAPTER_B
     target_key = "target_user_id" if chat_type == "private" else "target_group_id"
     target = "actual-user" if chat_type == "private" else "actual-group"

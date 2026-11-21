@@ -20,6 +20,7 @@ from .hub import get_hub, is_configured
 from .serialization import json_safe
 
 logger = get_logger("telemetry_exporter.command")
+_RECOVER_USAGE = "用法: /telemetry recover-held [limit]；limit 为 1–50 的整数，默认20"
 # Message uses object identity. Weak keys do not retain denied or intercepted commands.
 _inbound_adapters: WeakKeyDictionary[Message, str] = WeakKeyDictionary()
 
@@ -73,11 +74,13 @@ class TelemetryCommand(BaseCommand):
     dependencies: list[str] = ["telemetry_exporter:service:telemetry"]
 
     async def _route_and_execute(self, command_text: str) -> tuple[bool, str]:
-        """Reply to malformed input before delegating to the base command router."""
+        """Reject malformed input before the base router silently drops excess arguments."""
         try:
-            shlex.split(command_text)
+            parts = shlex.split(command_text)
         except ValueError:
             return await self._reply(False, "参数解析错误：请检查引号或转义符是否完整")
+        if len(parts) > 2 and parts[0] == "recover-held":
+            return await self._reply(False, _RECOVER_USAGE)
         return await super()._route_and_execute(command_text)
 
     async def _ensure_reply_context(self) -> None:
@@ -196,6 +199,22 @@ class TelemetryCommand(BaseCommand):
 
         return await self._reply(True, f"【不合规引用清单】\n{_dump(manifest_report())}")
 
+    @cmd_route("recover-held")
+    async def handle_recover_held(self, limit: str = "20") -> tuple[bool, str]:
+        """显式检查旧 http_422，默认20批、最多50批；仅安排原字节再次投递。"""
+        if not is_configured():
+            return await self._reply(
+                False, "遥测插件配置未加载成功，请检查 config/plugins/telemetry_exporter/config.toml",
+            )
+        # Keep conversion in this handler so invalid arguments also send a real reply.
+        if not limit.isascii() or not limit.isdigit() or len(limit) > 2 or not 1 <= int(limit) <= 50:
+            return await self._reply(False, _RECOVER_USAGE)
+        try:
+            summary = await get_hub().recover_v2_held(int(limit))
+        except Exception as exc:
+            return await self._reply(False, f"HELD 检查失败: {type(exc).__name__}；未确认 stored/applied")
+        return await self._reply(True, f"【HELD 检查】仅 scheduled 表示安排重试，不是 stored/applied。\n{_dump(summary)}")
+
     @cmd_route("retry-delivery")
     async def handle_retry_delivery(self) -> tuple[bool, str]:
         """允许可靠投递重试当前已加载凭据；不清除 fencing 或 HELD 状态。"""
@@ -207,5 +226,5 @@ class TelemetryCommand(BaseCommand):
 
         hub = get_hub()
         resumed = hub.resume_v2_credentials()
-        note = "已允许重试当前凭据" if resumed else "未恢复；fenced/未启动需人工处理"
+        note = "已允许重试当前凭据；不会解除 HELD" if resumed else "未恢复；fenced/未启动需人工处理；不会解除 HELD"
         return await self._reply(resumed, f"{note}\n{_dump(hub.delivery_status())}")

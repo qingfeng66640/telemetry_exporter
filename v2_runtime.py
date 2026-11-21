@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -10,15 +11,18 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
 from uuid import uuid4
 
+from src.app.plugin_system.api.log_api import get_logger
 from src.kernel.concurrency import get_task_manager
 
 from .v2_heartbeat import HeartbeatWorker
+from .v2_recovery import LEGACY_RECOVERY_ERROR_CONTRACT, RECOVERY_LIMIT, recovery_delay_ms
 from .v2_source import SourceResetError, SourceUnavailable, V2SourceReader, safe_snapshot
 from .v2_spool import DurableSpool
-from .v2_transport import DeliveryError, V2Transport, retry_delay
+from .v2_transport import MAX_INTEGER, DeliveryError, V2Transport, retry_delay
 
 T = TypeVar("T")
 HEALTH_FRESHNESS_SECONDS = 120.0
+logger = get_logger("telemetry_exporter.v2_runtime")
 
 
 @dataclass
@@ -123,10 +127,14 @@ class V2Runtime:
         self._collect_task: asyncio.Task[Any] | None = None
         self._collect_lock = asyncio.Lock()
         self._registration_lock = asyncio.Lock()
+        self._recovery_lock = asyncio.Lock()
+        self._recovery_task: asyncio.Task[Any] | None = None
         self._stopping = True
         self._registration_held = False
         self._registration_attempts = 0
         self._registration_retry_at_ms = 0
+        self._registration_settlement: dict[str, Any] | None = None
+        self._resume_registration_auth = False
         self.boot_id = str(uuid4())
         self.transport = transport or V2Transport(
             self._delivery.server_url, auth_header_name=config.delivery.auth_header_name,
@@ -157,6 +165,10 @@ class V2Runtime:
                 **self._delivery_cache, "ready": False, "source_reset_required": True,
             }
         self._delivery_cache = self._spool.status()
+        registration = self._delivery_cache["registration"]
+        self._registration_held = registration["state"] in ("held", "fenced")
+        self._registration_attempts = registration["attempts"]
+        self._registration_retry_at_ms = registration["next_retry_at_ms"]
         self._cache_error = None
 
     async def _run_spool(self, operation: Callable[[], T]) -> T:
@@ -287,6 +299,13 @@ class V2Runtime:
                 self._refresh_sync()
 
             await self._serial.run(open_spool)
+            registration = self._delivery_cache["registration"]
+            if registration["state"] in ("auth", "fenced"):
+                self.transport.note_error(DeliveryError(
+                    registration["error_code"], auth=registration["state"] == "auth",
+                    fenced=registration["state"] == "fenced", held=registration["state"] == "fenced",
+                    http_status=registration["http_status"],
+                ))
             await self._baseline()
             self._stopping = False
             self.heartbeat.start()
@@ -435,12 +454,120 @@ class V2Runtime:
         await self._upload_once(self._lanes["first_send"])
 
     async def retry_once(self) -> None:
-        """Send at most one due previously attempted batch, or settle its prior claim."""
-        await self._upload_once(self._lanes["retry"])
+        """Prioritize an eligible historical gap before claiming ordinary retry work."""
+        lane = self._lanes["retry"]
+        deadline = self._delivery_cache.get("next_automatic_legacy_recovery_at_ms")
+        if (lane.settlement is None and not lane.lock.locked()
+                and deadline is not None and self._now_ms() >= deadline):
+            await self._recover_held(limit=1, legacy=True, head_only=True)
+        await self._upload_once(lane)
+        await self.recovery_once()
+
+    async def recovery_once(self) -> dict[str, Any]:
+        """Recheck confirmed compatibility failures; legacy head recovery runs before retry claims."""
+        return await self._recover_held(limit=1, legacy=False)
+
+    async def recover_held(self, limit: int = 20) -> dict[str, Any]:
+        """Explicitly inspect eligible legacy http_422 only; scheduling is not stored/applied."""
+        if type(limit) is not int or not 1 <= limit <= RECOVERY_LIMIT:
+            raise ValueError("recovery_limit")
+        return await self._recover_held(limit=limit, legacy=True)
+
+    def _recovery_summary(self, checked: int, scheduled: int, reasons: dict[str, int]) -> dict[str, Any]:
+        """Report this pass's work and the cached total HELD count, without payload reads."""
+        return {"checked": checked, "scheduled": scheduled,
+                "still_held": self._delivery_cache.get("held_batches", 0),
+                "reasons": reasons, "next_recovery_at_ms": self._delivery_cache.get("next_recovery_at_ms")}
+
+    async def _recover_held(self, *, limit: int, legacy: bool, head_only: bool = False) -> dict[str, Any]:
+        """Serialize recovery with its own lock and the existing sole SQLite executor."""
+        if self._stopping or self._spool is None:
+            return self._recovery_summary(0, 0, {"not_running": 1})
+        if self.transport.pause_reason or self._registration_held:
+            return self._recovery_summary(0, 0, {self.transport.pause_reason or "registration_held": 1})
+        if head_only and self._delivery_cache.get("registration", {}).get("state") == "auth":
+            return self._recovery_summary(0, 0, {"registration_auth": 1})
+        if self._recovery_lock.locked():
+            return self._recovery_summary(0, 0, {"recovery_busy": 1})
+        async with self._recovery_lock:
+            self._recovery_task = asyncio.current_task()
+            try:
+                return await self._recover_reserved(limit=limit, legacy=legacy, head_only=head_only)
+            finally:
+                self._recovery_task = None
+
+    async def _recover_reserved(self, *, limit: int, legacy: bool, head_only: bool) -> dict[str, Any]:
+        """Persist cooldown before network; cancellation leaves the reservation safely waiting."""
+        assert self._spool is not None
+        tickets = await self._run_spool(lambda: self._spool.reserve_recovery(
+            self._now_ms(), limit=limit, legacy=legacy, head_only=head_only,
+        ))
+        if not tickets:
+            return self._recovery_summary(0, 0, {"cooldown_or_ineligible": 1})
+        scheduled = 0
+        reasons: dict[str, int] = {}
+        capability: dict[str, Any] | None = None
+        capability_error: DeliveryError | None = None
+        for ticket in tickets:
+            terminal = compatibility = schedule = False
+            try:
+                requirements = await self._run_spool(lambda: self._spool.recovery_requirements(ticket))
+            except ValueError:
+                requirements = None
+                terminal = True
+                reason = "local_batch_invalid"
+            else:
+                reason = "state_changed"
+            if requirements is not None:
+                if capability is None and capability_error is None:
+                    try:
+                        capability = await self.transport.capabilities(refresh=True)
+                    except DeliveryError as exc:
+                        self.transport.note_error(exc)
+                        capability_error = exc
+                        if exc.retry_after_seconds > 0:
+                            deadline = min(MAX_INTEGER, self._now_ms() + math.ceil(1000 * exc.retry_after_seconds))
+                            await self._run_spool(lambda: self._spool.defer_recovery(tickets, deadline))
+                if capability_error is not None:
+                    reason = capability_error.code
+                else:
+                    assert capability is not None
+                    if head_only and capability.get("error_contract") != LEGACY_RECOVERY_ERROR_CONTRACT:
+                        reason = "receiver_error_contract_required"
+                    else:
+                        try:
+                            self.transport.check_batch_capabilities(requirements, capability)
+                        except DeliveryError as exc:
+                            # A legacy probe missing a feature must keep its stronger gate on later checks.
+                            reason, compatibility = exc.code, exc.compatibility and not head_only
+                        else:
+                            reason, schedule = "scheduled", True
+            if self._stopping or self.transport.pause_reason:
+                schedule = False
+                reason = self.transport.pause_reason or "not_running"
+            changed = await self._run_spool(lambda: self._spool.finish_recovery(
+                ticket, self._now_ms(), schedule=schedule, reason=reason,
+                compatibility=compatibility, terminal=terminal,
+            ))
+            if changed and schedule:
+                scheduled += 1
+            if changed and head_only and (terminal or self.transport.pause_reason):
+                logger.warning(f"遥测历史批次恢复阻塞: seq={ticket['seq']}, reason={reason}")
+            reasons[reason] = reasons.get(reason, 0) + 1
+        return self._recovery_summary(len(tickets), scheduled, reasons)
+
+    async def _settle_registration(self) -> None:
+        """Retain the exact control-plane outcome until its serial metadata transaction succeeds."""
+        pending = self._registration_settlement
+        if pending is not None:
+            assert self._spool is not None
+            await self._run_spool(lambda: self._spool.finish_registration(**pending))
+            self._registration_settlement = None
 
     async def _ensure_registered(self) -> bool:
-        """Serialize the shared control plane, rechecking pause/backoff after acquiring it."""
+        """Serialize registration, persist before HTTP, and recover only confirmed compatibility HELD."""
         async with self._registration_lock:
+            await self._settle_registration()
             if (
                 self._stopping or self.transport.pause_reason or self._registration_held
                 or self._now_ms() < self._registration_retry_at_ms
@@ -448,23 +575,34 @@ class V2Runtime:
                 return False
             if self.transport.registered:
                 return True
-            if self._identity_stale:
-                await self._run_spool(lambda: None)
+            assert self._spool is not None
+            attempt = await self._run_spool(lambda: self._spool.reserve_registration(
+                self._now_ms(), resume_auth=self._resume_registration_auth,
+            ))
+            if attempt is None:
+                return False
+            self._resume_registration_auth = False
             assert self._identity is not None
             try:
                 await self.transport.register(self._identity)
             except DeliveryError as exc:
                 self.transport.note_error(exc)
                 self._last_error = exc.code
-                self._registration_held = exc.held
-                self._registration_attempts += 1
-                self._registration_retry_at_ms = self._now_ms() + int(1000 * retry_delay(
-                    self._registration_attempts, exc.retry_after_seconds,
-                    base=self._delivery.retry_base_seconds, maximum=self._delivery.retry_max_seconds,
+                self._registration_held = exc.held and not exc.compatibility
+                delay_ms = recovery_delay_ms(attempt) if exc.compatibility else math.ceil(1000 * retry_delay(
+                    attempt, base=self._delivery.retry_base_seconds, maximum=self._delivery.retry_max_seconds,
                 ))
+                deadline = min(MAX_INTEGER, self._now_ms() + max(delay_ms, math.ceil(1000 * exc.retry_after_seconds)))
+                outcome = ("fenced" if exc.fenced else "auth" if exc.auth else
+                           "compatibility" if exc.compatibility else "held" if exc.held else "retry")
+                self._registration_settlement = {
+                    "attempt": attempt, "outcome": outcome, "next_retry_at_ms": deadline,
+                    "error_code": exc.code, "error_category": exc.category, "http_status": exc.http_status,
+                }
+                await self._settle_registration()
                 return False
-            self._registration_attempts = 0
-            self._registration_retry_at_ms = 0
+            self._registration_settlement = {"attempt": attempt, "outcome": "ready", "next_retry_at_ms": 0}
+            await self._settle_registration()
             return True
 
     async def _upload_once(self, lane: _UploadLane) -> None:
@@ -569,6 +707,7 @@ class V2Runtime:
                     next_retry_at_ms=pending.next_retry_at_ms,
                     error_code=pending.error.code, held=pending.error.held,
                     expected_attempt=pending.batch["attempts"],
+                    error_category=pending.error.category, http_status=pending.error.http_status,
                 )
             pending.committed = True
             return True
@@ -582,6 +721,11 @@ class V2Runtime:
             return False
         self._last_error = pending.error.code if pending.error else None
         lane.settlement = None
+        error = pending.error
+        if pending.batch.get("recovery_kind") == "legacy" and error is not None and (
+            error.auth or error.fenced or (error.held and not error.compatibility)
+        ):
+            logger.warning(f"遥测历史批次重投停止: seq={pending.batch['seq']}, reason={error.code}")
         return True
 
     async def _loop(
@@ -602,7 +746,12 @@ class V2Runtime:
 
     def resume_credentials(self) -> bool:
         """Explicit retry of configured credentials, never an automatic writer takeover."""
-        return self.transport.resume_credentials()
+        if self._delivery_cache.get("registration", {}).get("state") == "fenced":
+            return False
+        resumed = self.transport.resume_credentials()
+        if resumed:
+            self._resume_registration_auth = True
+        return resumed
 
     async def stop(self) -> None:
         """Settle cleanup despite caller/manager cancellation; a cancelled stop is re-entrant."""
@@ -655,7 +804,7 @@ class V2Runtime:
         await self._await_cleanup(task)
 
     async def _release_resources(self) -> None:
-        """Drain a previous stop coordinator, then perform one no-settlement close."""
+        """Drain the previous stop before retiring uploads and persisting known registration decisions."""
         stop = self._stop_task
         if stop is not None and not stop.done():
             # Do not abandon a worker transaction or race a normal close already
@@ -742,6 +891,8 @@ class V2Runtime:
         tasks.update(lane.task for lane in self._lanes.values() if lane.task is not None)
         if self._collect_task is not None:
             tasks.add(self._collect_task)
+        if self._recovery_task is not None:
+            tasks.add(self._recovery_task)
         tasks.discard(asyncio.current_task())
         for task in tasks:
             task.cancel()
@@ -749,6 +900,10 @@ class V2Runtime:
         if tasks:
             await self._await_cleanup(asyncio.gather(*tasks, return_exceptions=True))
         self._tasks.clear()
+        if self._registration_settlement is not None:
+            # A known rejection/deadline cannot be reconstructed from a checking reservation.
+            # Settle even on explicit retirement; keep spool ownership if the write still fails.
+            await attempt(self._settle_registration, "registration_settlement")
         if not for_restart and not self._releasing_for_restart:
             if self._source_reset_pending:
                 await attempt(self._persist_source_reset, "source_reset")
@@ -756,11 +911,11 @@ class V2Runtime:
         await attempt(self.transport.close, "transport")
         # Retain SQLite for unresolved delivery/reset responsibility, not for an
         # unrelated heartbeat or HTTP close error.
-        unresolved = self._source_reset_pending or any(
+        unresolved = self._registration_settlement is not None or self._source_reset_pending or any(
             lane.settlement is not None for lane in self._lanes.values()
         )
         serial, spool = self._serial, self._spool
-        if serial is not None and (for_restart or not unresolved):
+        if serial is not None and self._registration_settlement is None and (for_restart or not unresolved):
             if spool is not None and await attempt(lambda: serial.run(spool.close), "spool"):
                 self._spool = None
             if self._spool is None and await attempt(serial.close, "executor"):

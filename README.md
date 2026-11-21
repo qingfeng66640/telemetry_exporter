@@ -104,6 +104,7 @@ runtime/streams/logs/plugins/events/instance 与 `llm.summary` 的白名单字�
 | `/telemetry collect` | 采集本地快照并打印摘要；v2 运行时同时等待可靠明细采集，不强制封窗或立即上传 | OPERATOR |
 | `/telemetry compliance` | 打印不合规引用清单 | OPERATOR |
 | `/telemetry retry-delivery` | 人工重试当前已加载凭据，不解除 fencing/HELD，不重新读取配置 | OPERATOR |
+| `/telemetry recover-held [limit]` | 有界复查旧 `http_422`，默认20/最多50；仅安排原字节重试，不表示 stored/applied | OPERATOR |
 
 ### HTTP 端点（只读）
 
@@ -239,6 +240,12 @@ v2 的同名 `stream_id` 是 Spool 持久传输流 UUID，两者不是同一身�
 6. **可靠投递的暂停与背压须明确处理**：401/403 暂停数据与心跳；
    `/telemetry retry-delivery` 仅重试当前凭据，不解除 HELD、注册冲突或 fencing。
    更换 key 后须重载，保留同一 Spool；不要删库或换路径绕过故障。
+   已确认兼容 HELD 可持久退避复查能力。对仅存旧 `http_422` 的历史冻结，后台从最早未确认批开始，
+   每轮至多检查一批；核对本地冻结数据以及接收端 `delivery-errors/1` 和所需能力后，才重投原批。
+   暂时失败遵守持久冷却及更长的 Retry-After；永久非法、鉴权与围栏不会由自动恢复解除。
+   `/telemetry recover-held [limit]` 仅作应急。能力声明不是接收证明，`STORED` 也不等于 `APPLIED`。
+   **升级顺序**：先核对运行中接收端的 health/capabilities、构建指纹及所需能力，再升级客户端并合法启动，
+   沿用同一 Spool。禁止删 DB、跳 seq、清 source epoch。步骤见 [接收指南](docs/RECEIVER_GUIDE.md)。
 7. **历史快照占用内存**：`history_size` 与 `recent_limit` 相互放大，
    且主导项 `by_stream` 无行数上限。既有估算参考中 `history_size=1000 × recent_limit=200`
    在 50 个活跃流时约 66 MB，500 个流时约 200 MB。插件启动时对

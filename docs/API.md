@@ -301,7 +301,14 @@ Spool 字段位于 `delivery.delivery.*`：
 | `window_seconds` / `next_seq` | 固定窗口及下一个待封存序号 |
 | `outbox_batches` / `outbox_bytes` | 未 ACK 批数及冻结内容字节数 |
 | `oldest_unacked_at_ms` | 最旧未 ACK 批创建时间或 null |
-| `held_batches` / `inflight_batches` | 待人工核查批及当前在途批 |
+| `held_batches` / `inflight_batches` | 冻结批（含兼容等待）及当前在途批 |
+| `pending_batches` / `stored_batches` / `applied_batches` | 待发送批 / 已获持久回执批 / 最近回执水位已证明应用的本地存储批；三者不同 |
+| `stored_waiting_apply_batches` | 已 stored 但最近水位未证明 applied；不代表接收端当前仍未应用 |
+| `earliest_blocking_seq` / `earliest_blocking_reason` | 最早未 ACK 序号及安全原因；无阻塞为 null |
+| `last_failure` | 最近持久失败的 code/category/http_status/at_ms/seq；无 message 原文 |
+| `next_recovery_at_ms` | 最早允许恢复检查时间，包含全局冷却与注册重试期限。legacy 仍需操作员触发；null 表示无候选 |
+| `registration` | 安全注册元数据：state/attempts/next_retry_at_ms/error_code/error_category/http_status；不含 writer/owner |
+| `last_observed_applied_through_seq` / `applied_watermark_freshness` | 最近 durable receipt 的应用水位 / 固定 unknown：不是实时 projector 状态 |
 | `first_send_pending_batches` / `retry_pending_batches` | 首次待发批 / 重试待发批；重试待发数包含尚未到期批，不表示当前可领取 |
 | `first_send_inflight_batches` / `retry_inflight_batches` | 各投递线当前在途批数，每线最多一批 |
 | `last_observed_window_end` | 最近观察窗口结束时间；不是完整覆盖保证 |
@@ -312,6 +319,18 @@ Spool 字段位于 `delivery.delivery.*`：
 | `restart_recovery_required` | 宿主取消后存在未落盘的内存结算结果；原冻结批留待重启幂等恢复，不代表本地 ACK 已提交 |
 
 `/telemetry retry-delivery` 只恢复当前已加载的凭据尝试，不解除 HELD、注册冲突或 server fencing，不强制立刻上传。更换 key 后须重载插件。
+
+#### HELD 升级恢复（不等于接收或应用）
+
+- `GET /ingest/v2/capabilities` 的 `batch_features` 声明 `log_counter_identity` / `model_identity_extended`；长模型同时检查原 `model_identity_max_chars`。缺所需能力时不盲发，登记兼容 HELD。
+- `async V2Runtime.recovery_once() -> dict[str, Any]` 每轮最多复查 1 批已确认兼容拒收。历史 `http_422` 则由后台重试 lane 优先检查最早未确认批，同轮共享持久探测限频；自动历史恢复要求新鲜鉴权 capabilities 声明 `delivery-errors/1` 与该批所需特性，并通过本地原始字节、摘要、批身份及窗口核对。已确认兼容拒收仅接受 HTTP 400/422/426 搭配白名单 `unsupported_protocol` / `unsupported_batch_capability` 或本地缺能力判定，不信任远端 category。
+- 安全诊断显式镜像 `delivery-errors/1` 枚举并校验状态范围：400/415/422 的非法批码保留为 `invalid_batch`，409/422 的冲突码为 `conflict`，408/429/5xx 的容量码为 `capacity`；未知码或状态错配保留 HTTP 状态并用 `http_<status>`，不透传任意字符串。410/413 始终永久 HELD（`invalid_batch`），401/403 始终 `auth`，409 围栏为 `fenced`；诊断保留具体 `writer_fenced`/`server_fenced`，共享暂停仍统一为 `server_fenced`。
+- 显式 `/telemetry recover-held [limit]`（OPERATOR）、`async V2Runtime.recover_held(limit: int = 20) -> dict[str, Any]`、`async TelemetryHub.recover_v2_held(limit: int = 20) -> dict[str, Any]` 只接纳旧 `http_422`（未记录新错误分类），默认20/上限50。先检查冻结 hash、本地协议、批次身份与窗口，再 fresh capabilities。每次只读取候选批，累计最多64MiB；不会扫描全部 payload。
+- 注册控制面也持久化发网前占位和结果：白名单确认的注册兼容拒收不设永久注册 HELD，由首次/重试发送循环到期自动重新注册；沿用本 boot 的身份和 writer，不因拒收主动换 writer。兼容重试至少60秒、指数上限3600秒，服务端更长 Retry-After 为下界；正常新 boot 保留同一 Spool 的期限。401/403 需显式凭据重试，fencing、永久/未知注册失败不自动放开。
+- schema 5 只添加恢复分类、次数、下次检查、进度、单行注册元数据与局部索引，保留原 bytes/hash/seq/identity；元数据计入容量。较早的 schema5 候选库仅在全部注册列缺失时原子补齐，部分缺失则报错，不重置既有期限。联网前持久占位，全局至少60秒；单批指数60/120/240…秒，上限3600秒；服务端更长的 `Retry-After` 会原子延长全局与本轮相关批次的最早检查时间，不受该指数上限截短。重启和重复命令不绕限频。自动复查历史批次时缺能力或错误合同保持历史分类，后续复查仍要求同样的安全门槛。
+- 能力通过仅转 pending，仍由原上传 lane CAS 领取/结算；真实上传再次兼容拒收继续退避，永久非法/未知422停止恢复。401/403 始终凭据暂停，409围栏不解除，410/413、其他未知4xx不自动解冻；不会删批或跳过序号。
+- 汇总 `checked/scheduled/reasons` 表示本次检查与安排；`still_held` 是刷新后本地安全缓存中的全部 HELD 批数，包含超出 limit、冷却中和不可恢复批，不是 `checked-scheduled`。`next_recovery_at_ms` 是全局最早复查时间；`next_automatic_legacy_recovery_at_ms` 是当前最早未确认批的自动历史复查期限（`null` 表示队首不符合条件），`earliest_blocking_recovery_reason` 提供该批的持久复查结果。期限不代表鉴权或围栏已放行。scheduled 不是 stored，更不是 applied。应用水位仅来自最近完整回执，之后可能陈旧；没有新回执时不会推断 projector 已完成。
+- `transport.server_runtime` 仅返回通过校验的 instance_id/started_at_ms/build_fingerprint/product_version；不含路径、token、header、内容或模型文本。心跳 delivery 字段白名单保持不变。
 
 ### 2.5.2 `GET <prefix>/observations`
 
@@ -997,7 +1016,7 @@ canonical 编码与匹配的整批 HTTP 200/201 stored/already_stored 回执；�
 | `collect()` | single-flight 采集本地快照；未配置时抛 RuntimeError；v2 运行时同时等待可靠源观察，不强制封窗或立即上传 |
 | `get_status()` | 未配置返回 `{configured:false}`；已配置含 configured/scheduler/registry/delivery/http_prefix，无 exporter；v2 状态见 §2.5.1 |
 
-`/telemetry`、`/telemetry collect`、`/telemetry compliance`、`/telemetry retry-delivery`
+`/telemetry`、`/telemetry collect`、`/telemetry compliance`、`/telemetry retry-delivery`、`/telemetry recover-held [limit]`
 均需 OPERATOR。retry-delivery 只允许重试当前已加载凭据；不解 HELD/注册冲突/fencing，
 不重新读取新 key，也不保证已经恢复发送。Service 没有公开的 `resume_credentials()` 或逐请求分页方法。
 逐请求查询属于接收端管理员鉴权 API，见 [接收指南 §1.8](RECEIVER_GUIDE.md#18-受权管理查询与告警)。

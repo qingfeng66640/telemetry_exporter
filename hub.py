@@ -183,6 +183,17 @@ class TelemetryHub:
             response["meta"]["next_cursor"] = response["data"][-1]["cursor"]
         return response
 
+    async def recover_v2_held(self, limit: int = 20) -> dict[str, Any]:
+        """Explicit legacy-422 inspection; never resume credentials or acknowledge a batch."""
+        from .v2_recovery import RECOVERY_LIMIT
+
+        if type(limit) is not int or not 1 <= limit <= RECOVERY_LIMIT:
+            raise ValueError("recovery_limit")
+        if self._v2_runtime is None:
+            return {"checked": 0, "scheduled": 0, "still_held": 0,
+                    "reasons": {"not_running": 1}, "next_recovery_at_ms": None}
+        return await self._v2_runtime.recover_held(limit)
+
     def resume_v2_credentials(self) -> bool:
         """只可人工重试当前鉴权；绝不换 writer 抢回 fenced 流。"""
         return bool(self._v2_runtime is not None and self._v2_runtime.resume_credentials())

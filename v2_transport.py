@@ -11,11 +11,12 @@ import time
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 
 from .v2_codec import PROTOCOL, canonical_bytes, parse_json
+from .v2_recovery import COMPATIBILITY_CODES as RECOVERABLE_CODES, batch_requirements
 
 MAX_INTEGER = 2**53 - 1
 SMALL_BYTES = 1024 * 1024
@@ -31,12 +32,49 @@ _RESERVED_HEADERS = {
 }
 
 
+# Explicit delivery-errors/1 mirror of the receiver's delivery_contract.py.
+# Keep this local: neither runtime imports nor dynamic remote allowlists are trusted.
+COMPATIBILITY_CODES = frozenset({"unsupported_protocol", "unsupported_batch_capability"})
+FENCING_CODES = frozenset({"writer_fenced", "server_fenced"})
+CAPACITY_CODES = frozenset({
+    "body_capacity", "control_capacity", "disk_capacity", "global_capacity",
+    "waiting_capacity", "server_busy",
+})
+CONFLICT_CODES = frozenset({
+    "active_stream_conflict", "batch_stored", "duplicate_record_identity",
+    "durable_observations_retained", "durable_stream_retained", "fence_exhausted",
+    "heartbeat_challenge_expired", "heartbeat_challenge_mismatch",
+    "heartbeat_sequence_replayed", "heartbeat_session_mismatch", "heartbeat_session_required",
+    "identity_conflict", "incomplete_batch", "manifest_conflict", "owner_conflict",
+    "part_conflict", "record_conflict", "sequence_finalized", "stream_conflict",
+})
+INVALID_BATCH_CODES = frozenset({
+    "aggregate_mismatch", "ambiguous_model_identity", "digest_mismatch",
+    "duplicate_json_key", "future_window", "incomplete_log_counter_identity",
+    "incomplete_records", "invalid_aggregate_key", "invalid_aggregates",
+    "invalid_attribution", "invalid_batch_id", "invalid_boolean", "invalid_commit",
+    "invalid_content", "invalid_cost", "invalid_coverage", "invalid_cursor",
+    "invalid_digest", "invalid_enum", "invalid_envelope", "invalid_error_type",
+    "invalid_fence", "invalid_fields", "invalid_heartbeat", "invalid_heartbeat_history_query",
+    "invalid_heartbeat_session", "invalid_identity", "invalid_integer", "invalid_json",
+    "invalid_json_number", "invalid_json_object", "invalid_json_type", "invalid_length",
+    "invalid_manifest", "invalid_observation_decimal", "invalid_observation_state",
+    "invalid_observation_window", "invalid_owner_token", "invalid_part", "invalid_part_index",
+    "invalid_query", "invalid_record_id", "invalid_record_order", "invalid_records",
+    "invalid_row_id", "invalid_snapshot_names", "invalid_snapshot_reason",
+    "invalid_snapshot_structure", "invalid_string", "invalid_uuid", "invalid_window",
+    "json_nesting_limit", "noncanonical_content", "part_content_type", "part_digest_mismatch",
+    "projection_response_limit", "unsafe_string", "unsupported_encoding", "window_binding",
+})
+
+
 class DeliveryError(Exception):
     """A bounded diagnostic code, never an HTTP body, URL, header or exception text."""
 
     def __init__(
         self, code: str, *, retry_after_seconds: float = 0,
         held: bool = False, auth: bool = False, fenced: bool = False,
+        category: str | None = None, http_status: int | None = None,
     ) -> None:
         """Describe the next state without retaining potentially secret response data."""
         super().__init__(code)
@@ -45,6 +83,15 @@ class DeliveryError(Exception):
         self.held = held
         self.auth = auth
         self.fenced = fenced
+        self.category = category or (
+            "fenced" if fenced else "auth" if auth else "permanent" if held else "transient"
+        )
+        self.http_status = http_status
+
+    @property
+    def compatibility(self) -> bool:
+        """Only a local allowlisted compatibility decision permits automatic recovery."""
+        return self.held and self.category == "compatibility" and self.code in RECOVERABLE_CODES
 
 
 def valid_int(value: Any, minimum: int = 0) -> bool:
@@ -124,33 +171,68 @@ def response_object(response: httpx.Response) -> dict[str, Any]:
     return value
 
 
-def check_http(response: httpx.Response, now: float) -> None:
-    """Classify errors before parsing successful protocol replies."""
+def safe_server_runtime(value: Any) -> dict[str, Any] | None:
+    """Accept only the agreed runtime identity, never source paths or arbitrary labels."""
+    if not isinstance(value, dict):
+        return None
+    instance = value.get("instance_id")
+    fingerprint = value.get("build_fingerprint")
+    if (not isinstance(instance, str) or not isinstance(fingerprint, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+            or not valid_int(value.get("started_at_ms")) or value.get("product_version") != "1.0.0"):
+        return None
+    try:
+        if str(UUID(instance)) != instance:
+            return None
+    except ValueError:
+        return None
+    return {key: value[key] for key in (
+        "instance_id", "started_at_ms", "build_fingerprint", "product_version",
+    )}
+
+
+def check_http(response: httpx.Response, now: float, *, capability_probe: bool = False) -> None:
+    """Classify by HTTP precedence; keep pacing when a capability route may be retried."""
     status = response.status_code
     if status in (200, 201):
         return
     retry_after = parse_retry_after(response.headers.get("retry-after"), now)
     if status in (401, 403):
-        raise DeliveryError("credentials_rejected", auth=True)
+        raise DeliveryError("credentials_rejected", auth=True, http_status=status)
+    try:
+        body = response_object(response)
+    except DeliveryError:
+        body = {}
+    error = body.get("error")
+    candidate = error.get("code") if isinstance(error, dict) else None
+    # Legacy fencing replies also stop the writer; they never grant recovery.
+    detail = body.get("detail")
+    legacy = detail.get("code") or detail.get("error") if isinstance(detail, dict) else detail
     if status == 409:
-        code = None
-        try:
-            body = response_object(response)
-            detail = body.get("detail")
-            error = body.get("error")
-            code = error.get("code") if isinstance(error, dict) else error or body.get("code")
-            if isinstance(detail, dict):
-                code = detail.get("code") or detail.get("error") or code
-            elif isinstance(detail, str):
-                code = detail
-        except DeliveryError:
-            pass
-        if code in ("writer_fenced", "server_fenced"):
-            raise DeliveryError("server_fenced", held=True, fenced=True)
-        raise DeliveryError("http_409", held=True)
-    if status in (410, 413, 422):
-        raise DeliveryError(f"http_{status}", held=True)
-    raise DeliveryError(f"http_{status}", retry_after_seconds=retry_after)
+        for item in (candidate, legacy, error, body.get("code")):
+            if isinstance(item, str) and item in FENCING_CODES:
+                raise DeliveryError(item, held=True, fenced=True, http_status=status)
+    if body.get("protocol") != PROTOCOL or not isinstance(candidate, str):
+        candidate = None
+    code = f"http_{status}"
+    category = "unknown"
+    held = 400 <= status < 500 and status not in (408, 429)
+    if status in (410, 413):
+        category = "invalid_batch"
+        if candidate in INVALID_BATCH_CODES or candidate in CAPACITY_CODES:
+            code = candidate
+    elif status in (408, 429) or 500 <= status <= 599:
+        category = "capacity" if status == 429 or candidate in CAPACITY_CODES else "transient"
+        if candidate in CAPACITY_CODES:
+            code = candidate
+    elif status in (400, 422, 426) and candidate in COMPATIBILITY_CODES:
+        code, category = candidate, "compatibility"
+    elif status in (409, 422) and candidate in CONFLICT_CODES:
+        code, category = candidate, "conflict"
+    elif status in (400, 415, 422) and candidate in INVALID_BATCH_CODES:
+        code, category = candidate, "invalid_batch"
+    raise DeliveryError(code, held=held, http_status=status, category=category,
+                        retry_after_seconds=retry_after if capability_probe or not held or category == "compatibility" else 0)
 
 
 class V2Transport:
@@ -182,6 +264,8 @@ class V2Transport:
         self._limits: dict[str, int] = {}
         self.pause_reason: str | None = None
         self.last_error: str | None = None
+        self.last_failure: dict[str, Any] | None = None
+        self._server_runtime: dict[str, Any] | None = None
 
     @property
     def registered(self) -> bool:
@@ -212,7 +296,11 @@ class V2Transport:
     def note_error(self, error: DeliveryError) -> None:
         """Share credential/fencing pauses between independent HTTP channels."""
         self.last_error = error.code
-        if error.fenced or (error.auth and self.pause_reason != "server_fenced"):
+        self.last_failure = {"code": error.code, "category": error.category,
+                             "http_status": error.http_status, "at_ms": int(self._clock() * 1000)}
+        if error.fenced:
+            self.pause_reason = "server_fenced"
+        elif error.auth and self.pause_reason != "server_fenced":
             self.pause_reason = error.code
 
     def resume_credentials(self) -> bool:
@@ -227,6 +315,8 @@ class V2Transport:
         return {
             "registered": self.registered, "paused": self.pause_reason is not None,
             "pause_reason": self.pause_reason, "last_error": self.last_error,
+            "last_failure": None if self.last_failure is None else dict(self.last_failure),
+            "server_runtime": None if self._server_runtime is None else dict(self._server_runtime),
         }
 
     async def _request(
@@ -234,6 +324,7 @@ class V2Transport:
         binary: bool = False, auxiliary: bool = False,
     ) -> dict[str, Any]:
         """Apply a total deadline including semaphore, headers, connect and body reads."""
+        capability_probe = method == "GET" and path == "/ingest/v2/capabilities"
         try:
             async with asyncio.timeout(self._timeout):
                 async with self._auxiliary_semaphore if auxiliary else self._semaphore:
@@ -263,19 +354,23 @@ class V2Transport:
                         follow_redirects=False,
                     ) as response:
                         if response.status_code in (401, 403):
-                            raise DeliveryError("credentials_rejected", auth=True)
+                            raise DeliveryError("credentials_rejected", auth=True, http_status=response.status_code)
+                        safe_headers = {key: value for key, value in response.headers.items()
+                                        if key.lower() in ("content-type", "retry-after")}
                         chunks = bytearray()
                         async for chunk in response.aiter_bytes():
                             chunks.extend(chunk)
                             if len(chunks) > 64 * 1024:
+                                check_http(httpx.Response(response.status_code, headers=safe_headers), self._clock(),
+                                           capability_probe=capability_probe)
                                 raise DeliveryError("invalid_response")
                         # Bounded response materialization keeps status/JSON checks testable.
                         reply = httpx.Response(
                             response.status_code,
-                            headers={key: value for key, value in response.headers.items() if key.lower() in ("content-type", "retry-after")},
+                            headers=safe_headers,
                             content=bytes(chunks),
                         )
-                    check_http(reply, self._clock())
+                    check_http(reply, self._clock(), capability_probe=capability_probe)
                     return response_object(reply)
         except DeliveryError as exc:
             self.note_error(exc)
@@ -299,6 +394,7 @@ class V2Transport:
             )
             if reply.get("protocol") != PROTOCOL:
                 raise DeliveryError("capabilities_invalid")
+            self._server_runtime = safe_server_runtime(reply.get("runtime"))
             self._capabilities = dict(reply)
             self._capabilities_at = self._clock()
             return dict(reply)
@@ -395,6 +491,22 @@ class V2Transport:
             *expected, "status", "ordering_state", "applied_through_seq", "missing_expected_seq",
         )}
 
+    @staticmethod
+    def check_batch_capabilities(requirements: dict[str, int], capability: dict[str, Any]) -> None:
+        """Require explicit features and the existing long-model character bound."""
+        if capability.get("protocol") != PROTOCOL:
+            raise DeliveryError("capabilities_invalid")
+        features = capability.get("batch_features", [])
+        if not isinstance(features, list) or any(not isinstance(item, str) for item in features):
+            raise DeliveryError("capabilities_invalid")
+        if "log_counter_identity" in requirements and "log_counter_identity" not in features:
+            raise DeliveryError("receiver_log_capability_required", held=True, category="compatibility")
+        if "model_identity_extended" in requirements:
+            maximum = capability.get("model_identity_max_chars")
+            if ("model_identity_extended" not in features or not valid_int(maximum, 1)
+                    or maximum < requirements["model_identity_extended"]):
+                raise DeliveryError("receiver_identity_capability_required", held=True, category="compatibility")
+
     async def upload(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Send frozen canonical bytes directly or as deterministic parts, then validate ACK."""
         raw = batch["content_bytes"]
@@ -408,21 +520,22 @@ class V2Transport:
             raise DeliveryError("local_batch_invalid", held=True)
         if len(raw) > min(MAX_BATCH_BYTES, self._limits.get("max_content_bytes", MAX_BATCH_BYTES)):
             raise DeliveryError("batch_too_large", held=True)
-        # 仅为新长身份协商能力；发送仍使用原始冻结bytes，不重编码。
+        # Capability declarations authorize only an attempt, never a durable ACK.
         try:
-            records = parse_json(raw)["payload"]["request_records"]
-            extended = max((len(record.get(field) or "") for record in records
-                            for field in ("model_id", "model_name")), default=0)
-            needs_extension = any(
-                len(record.get("model_id") or "") > 1024
-                or len(record.get("model_name") or "") > 256 for record in records
-            )
-        except (KeyError, TypeError, ValueError):
+            requirements = batch_requirements(parse_json(raw))
+        except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
             raise DeliveryError("local_batch_invalid", held=True) from None
-        if needs_extension:
-            maximum = (await self.capabilities()).get("model_identity_max_chars")
-            if not valid_int(maximum, 1) or maximum < extended:
-                raise DeliveryError("receiver_identity_capability_required", retry_after_seconds=60)
+        if requirements:
+            try:
+                capability = await self.capabilities()
+            except DeliveryError as error:
+                if not error.held or error.fenced or error.auth or error.compatibility:
+                    raise
+                # A missing/refused discovery route proves nothing about this batch.
+                # Keep it pending and try discovery again, without posting unchecked bytes.
+                raise DeliveryError(error.code, http_status=error.http_status, category="transient",
+                                    retry_after_seconds=error.retry_after_seconds) from None
+            self.check_batch_capabilities(requirements, capability)
         # The envelope wraps the exact stored bytes, avoiding parse/re-encode on retries.
         envelope = b'{"content":' + raw + b',"payload_sha256":' + canonical_bytes(batch["payload_sha256"]) + b'}'
         if len(envelope) <= min(SMALL_BYTES, self._limits.get("single_bytes", SMALL_BYTES)):

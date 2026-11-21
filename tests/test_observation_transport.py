@@ -132,7 +132,7 @@ async def test_long_identity_waits_for_explicit_receiver_capability(supported: b
     async def capability(request: httpx.Request) -> httpx.Response:
         """模拟旧接收端或支持长身份的接收端。"""
         return httpx.Response(200, json={"protocol": PROTOCOL,
-            **({"model_identity_max_chars": 65536} if supported else {})})
+            **({"model_identity_max_chars": 65536, "batch_features": ["model_identity_extended"]} if supported else {})})
 
     async def data(request: httpx.Request) -> httpx.Response:
         """记录线上冻结封装，回传完整事实回执。"""

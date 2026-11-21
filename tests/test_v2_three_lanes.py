@@ -314,7 +314,10 @@ def test_legacy_queue_reopens_without_lane_schema_or_payload_changes(tmp_path: P
         interrupted = spool.get_due(2700000)
         assert interrupted["seq"] == 2
         before = {seq: spool.get_batch(f"{identity['stream_id']}:{seq}") for seq in range(5)}
+    from test_v2_held_recovery import remove_recovery_schema
+
     with sqlite3.connect(path) as connection:
+        remove_recovery_schema(connection)
         connection.execute("ALTER TABLE state DROP COLUMN source_proof")
         connection.execute(f"PRAGMA user_version={version}")
         if version == 2:
@@ -323,8 +326,8 @@ def test_legacy_queue_reopens_without_lane_schema_or_payload_changes(tmp_path: P
         columns = [row[1] for row in connection.execute("PRAGMA table_info(batches)")]
     with DurableSpool(path, now=lambda: clock.now) as spool:
         assert spool.identity() == identity
-        assert [row[1] for row in spool._db.execute("PRAGMA table_info(batches)")] == columns
-        assert spool._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert [row[1] for row in spool._db.execute("PRAGMA table_info(batches)")][:len(columns)] == columns
+        assert spool._db.execute("PRAGMA user_version").fetchone()[0] == 5
         for seq, old in before.items():
             current = spool.get_batch(old["batch_id"])
             assert current["content_bytes"] == old["content_bytes"]
