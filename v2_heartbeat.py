@@ -20,9 +20,87 @@ DELIVERY_FIELDS = (
     "last_observed_window_end", "applied_through_seq",
 )
 
+LIVE_STREAMS_FEATURE = "live_running_streams/1"
+# The longest configured heartbeat is 60 seconds. Allow one tick plus probe margin.
+_LIVE_CAPABILITY_TTL = 90.0
+_LIVE_CAPABILITY_REFRESH = 30.0
+_LIVE_SHAPE_COOLDOWN = 60.0
+_LIVE_SHAPE_REJECTIONS = frozenset({"invalid_heartbeat", "invalid_fields"})
+
+
+class _LiveStreams:
+    """A bounded optional probe and one in-memory gauge; never queue or replay samples."""
+
+    def __init__(self, read_count: Callable[[], int | None]) -> None:
+        """Store the stateless in-memory sampling callback."""
+        self.read_count = read_count
+        self.probe: asyncio.Task[Any] | None = None
+        self.probe_at = float("-inf")
+        self.support_until = float("-inf")
+        self.generation = 0
+        self.require_plain = False
+
+    def invalidate(self) -> None:
+        """Drop prior support and ignore any reply issued before this transition."""
+        self.support_until = float("-inf")
+        self.generation += 1
+
+    async def refresh(self, transport: V2Transport, monotonic: Callable[[], float]) -> None:
+        """Probe through the transport's auxiliary lane without awaiting it from heartbeat."""
+        started, generation = monotonic(), self.generation
+        try:
+            reply = await transport.heartbeat_capabilities()
+        except DeliveryError as error:
+            if generation == self.generation:
+                self.invalidate()
+                self.probe_at = max(self.probe_at, monotonic() + error.retry_after_seconds)
+            return
+        except Exception:
+            if generation == self.generation:
+                self.invalidate()
+            return
+        if generation == self.generation:
+            features = reply.get("heartbeat_features")
+            supported = (isinstance(features, list) and all(isinstance(item, str) for item in features)
+                         and LIVE_STREAMS_FEATURE in features and not transport.pause_reason)
+            self.support_until = started + _LIVE_CAPABILITY_TTL if supported else float("-inf")
+
+    def kick(self, transport: V2Transport, monotonic: Callable[[], float]) -> None:
+        """Start at most one managed probe per refresh period; never delay heartbeat."""
+        now = monotonic()
+        if now < self.probe_at or (self.probe is not None and not self.probe.done()):
+            return
+        self.probe_at = now + _LIVE_CAPABILITY_REFRESH
+        self.probe = get_task_manager().create_task(
+            self.refresh(transport, monotonic), name="telemetry_v2_heartbeat_capabilities", daemon=True,
+        ).task
+
+    def sample(self, clock: Callable[[], float], now: float) -> dict[str, int | None] | None:
+        """Read the current gauge only with fresh support; unknown is distinct from zero."""
+        if self.require_plain or now >= self.support_until:
+            return None
+        try:
+            count = self.read_count()
+        except Exception:
+            count = None
+        sampled_at_ms = int(clock() * 1000)
+        if not valid_int(sampled_at_ms):
+            return None
+        return {"sampled_at_ms": sampled_at_ms, "running_count": count if valid_int(count) else None}
+
+    async def stop(self) -> None:
+        """Retire an in-flight probe before the owning transport can close."""
+        self.invalidate()
+        self.probe_at = float("-inf")
+        self.require_plain = False
+        if self.probe is not None:
+            self.probe.cancel()
+            await asyncio.gather(self.probe, return_exceptions=True)
+            self.probe = None
+
 
 class HeartbeatWorker:
-    """One current challenge and one HTTP client/semaphore, with no source/spool access."""
+    """One current nonce, independent HTTP pool, and optional fresh in-memory streams gauge."""
 
     def __init__(
         self, transport: V2Transport, status_cache: Callable[[], dict[str, Any]], *,
@@ -30,10 +108,12 @@ class HeartbeatWorker:
         timeout_seconds: float = 5, client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        live_running_count: Callable[[], int | None] | None = None,
     ) -> None:
-        """Accept only an in-memory status callback; transport supplies writer headers."""
+        """Accept in-memory status and gauge callbacks; transport supplies writer headers."""
         self._transport = transport
         self._status_cache = status_cache
+        self._live = None if live_running_count is None else _LiveStreams(live_running_count)
         self.boot_id = boot_id or str(uuid4())
         self._interval = max(0.01, interval_seconds)
         self._timeout = min(5.0, max(0.01, timeout_seconds))
@@ -143,19 +223,27 @@ class HeartbeatWorker:
         """Send one fresh sample, or perform one handshake; never replay old samples."""
         if self._stopping or self._semaphore.locked() or self._monotonic() < self._next_allowed:
             return False
+        live = self._live
         if self._transport.pause_reason:
+            if live is not None:
+                live.invalidate()
             self._state = "paused"
             self._last_error = self._transport.pause_reason
             return False
         if not self._transport.registered:
+            if live is not None:
+                live.invalidate()
             self._state = "registration_required"
             return False
         async with self._semaphore:
+            sent_live = False
             try:
                 self._transport.writer_headers()  # Check shared auth/fencing pause first.
                 identity = self._transport.identity
                 assert identity is not None
                 stream_id = identity["stream_id"]
+                if live is not None:
+                    live.kick(self._transport, self._monotonic)
                 if self._session is None or self._monotonic() >= self._challenge_deadline:
                     self._session = None
                     await self._handshake(stream_id)
@@ -163,13 +251,18 @@ class HeartbeatWorker:
                 health, delivery = self._sample()
                 session = self._session
                 sequence = self._sequence
-                reply = await self._request("/ingest/v2/heartbeat", {
+                sample = live.sample(self._clock, self._monotonic()) if live is not None else None
+                body = {
                     "protocol": PROTOCOL, "stream_id": stream_id, "boot_id": self.boot_id,
                     "session_id": session["session_id"], "challenge": session["challenge"],
                     "heartbeat_seq": sequence, "generated_at_ms": int(self._clock() * 1000),
                     "uptime_ms": max(0, int((self._monotonic() - self._started_at) * 1000)),
                     "health": health, "delivery": delivery,
-                })
+                }
+                if sample is not None and sample["sampled_at_ms"] <= body["generated_at_ms"]:
+                    body["live_streams"] = sample
+                    sent_live = True
+                reply = await self._request("/ingest/v2/heartbeat", body)
                 if (
                     reply.get("protocol") != PROTOCOL or reply.get("stream_id") != stream_id
                     or reply.get("session_id") != session["session_id"]
@@ -183,6 +276,8 @@ class HeartbeatWorker:
                 self._session = {"session_id": session["session_id"], "challenge": challenge}
                 self._challenge_deadline = deadline
                 self._sequence += 1
+                if live is not None and not sent_live:
+                    live.require_plain = False
                 self._state = "alive"
                 self._last_error = None
                 self._last_alive_at_ms = reply["server_time_ms"]
@@ -190,6 +285,13 @@ class HeartbeatWorker:
             except DeliveryError as exc:
                 # A lost reply may have consumed the nonce: re-handshake, never replay it.
                 self._session = None
+                if live is not None:
+                    if exc.auth or exc.fenced:
+                        live.invalidate()
+                    elif sent_live and exc.http_status == 422 and exc.code in _LIVE_SHAPE_REJECTIONS:
+                        live.invalidate()
+                        live.require_plain = True
+                        live.probe_at = max(live.probe_at, self._monotonic() + _LIVE_SHAPE_COOLDOWN)
                 self._transport.note_error(exc)
                 self._last_error = exc.code
                 self._state = "paused" if exc.auth or exc.fenced else "reconnecting"
@@ -197,6 +299,8 @@ class HeartbeatWorker:
                 return False
             except Exception:
                 self._session = None
+                if live is not None:
+                    live.invalidate()
                 self._state = "reconnecting"
                 self._last_error = "heartbeat_internal_error"
                 return False
@@ -230,6 +334,8 @@ class HeartbeatWorker:
                 await asyncio.gather(self._task, return_exceptions=True)
         finally:
             self._task = None
+            if self._live is not None:
+                await self._live.stop()
             if self._client is not None:
                 await self._client.aclose()
                 self._client = None

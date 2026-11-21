@@ -93,6 +93,7 @@ class V2Runtime:
         self, config: Any, *, source: V2SourceReader | None = None,
         snapshot_collector: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         health_collector: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        live_running_count: Callable[[], int | None] | None = None,
         transport: V2Transport | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
@@ -145,7 +146,7 @@ class V2Runtime:
             self.transport, self.heartbeat_cache, boot_id=self.boot_id,
             interval_seconds=self._delivery.heartbeat_interval_seconds,
             timeout_seconds=self._delivery.heartbeat_timeout_seconds,
-            clock=clock, monotonic=monotonic,
+            clock=clock, monotonic=monotonic, live_running_count=live_running_count,
         )
 
     def _now_ms(self) -> int:

@@ -198,7 +198,7 @@ part receipt **不允许**回收任何整批未确认内容。
 当前样本与 writer headers；服务端验证未用/未过期 nonce 后才刷新接收时间并返回下一 challenge。
 默认 **30s 周期 / 120s TTL**；心跳总 HTTP 截止默认/最大 5s，数据每请求默认/最大 10s。
 
-- 心跳有独立 task、HTTP 连接池/信号量，只读取轻量状态缓存，**不等源查询、Spool I/O、批次上传或应用**。
+- 心跳有独立 task、HTTP 连接池/信号量，只读取轻量状态缓存与可选实时内存计数，**不等源查询、Spool I/O、批次上传或应用**。
   仍需有效注册/凭据/writer；独立不是绕过鉴权围栏。
 - 不入 Spool、不重放旧样本。响应丢失、session/nonce 过期或明确 409 时重新握手；
   旧 nonce 不能刷新 alive。fenced 则暂停，不重建 writer 自动夺回。
@@ -208,6 +208,8 @@ part receipt **不允许**回收任何整批未确认内容。
   delivery 只带 outbox 批数/字节、最旧未 ACK 时间、最近观察窗与缓存 applied 水位。
 - 服务端重启后 current alive 应为 unknown/reconnecting，不能把历史接收记录当实时存活。
   历史写入失败影响历史 coverage，不应改写计量账；服务端整体不可达时客户端状态为未知。
+- 仅在同端点鉴权的 capabilities 明确声明 `heartbeat_features` 含 `live_running_streams/1` 时发送可选 `live_streams`。发送当下独立读取活跃聊天流内存计数，附真实 `sampled_at_ms`；`running_count: 0` 是实测空闲，`null` 是本次采集不可用，省略字段不会续期。能力探测不阻塞心跳；旧端或探测过期/失败维持原格式。带扩展发送遇明确 HTTP 422 `invalid_heartbeat` / `invalid_fields` 时丢弃旧 nonce、暂退原格式并重新探测，鉴权、围栏和临时错误照常处理。
+- 接收端实时展示通过 `GET /api/live/streams`（`view=current|trend`）独立读取，趋势按服务端受理时间分 30 秒桶、最近 30 分钟。实时样本不入客户端 Spool、不回填历史、不参与正式用量或推进 `APPLIED`；历史图表仍只读已按序应用的数据。
 
 ### 1.8 受权管理查询与告警
 

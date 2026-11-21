@@ -321,7 +321,7 @@ class V2Transport:
 
     async def _request(
         self, method: str, path: str, *, body: bytes, registration: bool = False,
-        binary: bool = False, auxiliary: bool = False,
+        binary: bool = False, auxiliary: bool = False, report_error: bool = True,
     ) -> dict[str, Any]:
         """Apply a total deadline including semaphore, headers, connect and body reads."""
         capability_probe = method == "GET" and path == "/ingest/v2/capabilities"
@@ -373,12 +373,23 @@ class V2Transport:
                     check_http(reply, self._clock(), capability_probe=capability_probe)
                     return response_object(reply)
         except DeliveryError as exc:
-            self.note_error(exc)
+            if report_error or exc.fenced:
+                self.note_error(exc)
             raise
         except (TimeoutError, httpx.TimeoutException):
             raise DeliveryError("request_timeout") from None
         except (httpx.HTTPError, OSError, ValueError):
             raise DeliveryError("network_error") from None
+
+    async def heartbeat_capabilities(self) -> dict[str, Any]:
+        """Discover optional gauges without treating a blocked discovery route as writer auth failure."""
+        reply = await self._request(
+            "GET", "/ingest/v2/capabilities", body=b"", registration=True,
+            auxiliary=True, report_error=False,
+        )
+        if reply.get("protocol") != PROTOCOL:
+            raise DeliveryError("capabilities_invalid")
+        return reply
 
     async def capabilities(self, *, refresh: bool = False) -> dict[str, Any]:
         """有界缓存接收端扩展能力；不支持时不猜测或降级新载荷。"""

@@ -264,6 +264,15 @@ class TelemetryHub:
             raise RuntimeError("telemetry_snapshot_unavailable")
         return snapshot
 
+    @staticmethod
+    def _live_running_count() -> int | None:
+        """Read the existing stream-loop gauge without acquiring the history collector."""
+        from . import compat
+
+        stats = compat.get_runtime_stats("runtime.stream_loop_manager")
+        count = stats.get("active_streams") if isinstance(stats, dict) else None
+        return count if type(count) is int and count >= 0 else None
+
     async def _collect_health_snapshot(self) -> dict[str, Any]:
         """源 reset 后仅读框架内存健康，不再查询统计明细或窗口汇总。"""
         from .compliance import CompatRegistry
@@ -409,6 +418,7 @@ class TelemetryHub:
                     self._v2_runtime = V2Runtime(
                         self._config, snapshot_collector=self._collect_snapshot_once,
                         health_collector=self._collect_health_snapshot,
+                        live_running_count=self._live_running_count,
                     )
                 await self._v2_runtime.start()
                 await self._start_observations()

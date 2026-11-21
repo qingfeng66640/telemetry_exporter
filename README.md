@@ -246,6 +246,7 @@ v2 的同名 `stream_id` 是 Spool 持久传输流 UUID，两者不是同一身�
    `/telemetry recover-held [limit]` 仅作应急。能力声明不是接收证明，`STORED` 也不等于 `APPLIED`。
    **升级顺序**：先核对运行中接收端的 health/capabilities、构建指纹及所需能力，再升级客户端并合法启动，
    沿用同一 Spool。禁止删 DB、跳 seq、清 source epoch。步骤见 [接收指南](docs/RECEIVER_GUIDE.md)。
+   支持 `live_running_streams/1` 的接收端可通过独立心跳展示当前活跃聊天流和最近 30 分钟趋势，不等历史补缺；正式用量和历史图表仍只读按序应用的结果。旧接收端继续使用原有心跳。
 7. **历史快照占用内存**：`history_size` 与 `recent_limit` 相互放大，
    且主导项 `by_stream` 无行数上限。既有估算参考中 `history_size=1000 × recent_limit=200`
    在 50 个活跃流时约 66 MB，500 个流时约 200 MB。插件启动时对
