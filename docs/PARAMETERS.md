@@ -246,8 +246,8 @@ require_auth = false
 | 类型 | `bool` |
 | 默认 | `true` |
 
-**语义**：`false` 时**全部 6 个端点**（含 `/health`）返回 `404`。
-用户既然显式关闭，就不应还能读到任何插件状态。
+`false` 时关闭七个遥测端点，包括 `/health` 和 `/observations`。请求通过所需鉴权和参数校验后返回 `404`。
+框架生成的 `/docs`、`/redoc` 和 `/openapi.json` 仍可通过配置的前缀访问。
 
 ### `prefix` — 路由挂载前缀
 
@@ -315,22 +315,17 @@ TOML 中**必须加引号**：`prefix = "/telemetry"`（不加引号会被解析
 | 类型 | `bool` |
 | 默认 | `false` |
 
-**语义**：是否强制挂载框架的 `VerifiedDep` 鉴权。
+此项控制是否为 `/snapshot`、`/collect`、`/history`、`/compliance` 和 `/status` 强制挂载框架的 `VerifiedDep`。
 
-实际生效逻辑：
-
-| 条件 | 是否挂鉴权 |
+| 条件 | 这五个端点的鉴权行为 |
 |---|---|
-| 核心 `core.toml` 已配 `[http_router].api_keys` | 是（与本项无关） |
-| 本项 `true` | 是 |
-| 本项 `false` 且核心未配 | 否（启动日志会告警"当前无鉴权"） |
+| 核心 `[http_router].api_keys` 非空 | 要求有效的 `X-API-Key`，与本项取值无关 |
+| 核心密钥列表为空，本项为 `true` | 拒绝请求并返回 `401` |
+| 核心密钥列表为空，本项为 `false`（默认） | 无需密钥，启动日志会提示未启用鉴权 |
 
-> ⚠️ **启用前必须先在 `config/core.toml` 配置 `api_keys`**。
-> 框架的 `_validate_api_key` 在密钥列表为空时会**拒绝所有请求**：
-> 设 `require_auth = true` 而核心无密钥 → 端点全部 401。
-> 这是刻意的 fail-closed 设计（宁可不服务，也不裸奔）。
-
-`/health` **始终免鉴权**，否则启用鉴权后探针不可用。
+`/observations` 始终要求有效密钥，核心密钥列表为空时返回 `401`。
+`/health` 始终免鉴权，仍受 `http_server.enabled` 控制。
+修改 `config/core.toml` 的 `[http_router].api_keys` 后需重启 Neo-MoFox。
 
 ## 5. `[delivery]` 可靠投递
 

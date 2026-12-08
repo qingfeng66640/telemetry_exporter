@@ -1,7 +1,7 @@
 # telemetry_exporter
 
-采集本 Neo-MoFox 实例的核心运行信息、LLM 请求总览与活跃聊天流，通过只读 HTTP 端点
-暴露，并可选地通过 `telemetry-batch/2` 持久批次协议上报到自建接收端。
+采集本 Neo-MoFox 实例的核心运行信息、LLM 请求总览与活跃聊天流，提供本地 HTTP 运维接口，
+并可选地通过 `telemetry-batch/2` 持久批次协议上报到自建接收端。安装包提供客户端和协议文档，接收端需单独部署。
 
 ## 文档
 
@@ -14,11 +14,13 @@
 | 配置插件 | [`docs/PARAMETERS.md`](docs/PARAMETERS.md) |
 | 框架维护者 | [`COMPLIANCE.md`](COMPLIANCE.md) |
 
-> **遥测是插件主动向外 POST**。插件自带的那套 HTTP 端点
-> （`/snapshot`、`/health` 等）仅供**本地运维排查**，
-> 内网部署时通常应保持 `http_server.enabled = false`，不需要对外开放。
+> **默认仅在本机监听。** Neo-MoFox 默认在 `127.0.0.1:8000/telemetry` 提供本地运维接口。默认核心密钥为空，
+> 插件也不强制鉴权。本机调用者无需密钥即可读取普通快照和历史，其中可含模型标识、供应商 URL、请求名和聊天流 ID。
+> 请保留回环监听。需要经反向代理访问时，用 TLS 和访问控制限制整个 `/telemetry` 路径，
+> 并配置核心密钥。可用 `http_server.enabled = false` 关闭遥测数据端点。可靠投递默认关闭。
 
 - 插件版本（manifest）：1.0.0
+- 许可证为 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅第 3 版，SPDX 标识 `AGPL-3.0-only`）。
 - 本地快照 `schema_version`：1.1.0（仅本地运维快照）
 - 可靠模式 `protocol`：`telemetry-batch/2`（不是把旧 schema 改为 2；插件 manifest 版本不变）
 - 组件签名：`telemetry_exporter:service:telemetry`、`telemetry_exporter:router:telemetry_api`、`telemetry_exporter:command:telemetry`、`telemetry_exporter:event_handler:telemetry_reply_context`（按可信入站适配器回复命令）
@@ -106,36 +108,25 @@ runtime/streams/logs/plugins/events/instance 与 `llm.summary` 的白名单字�
 | `/telemetry retry-delivery` | 人工重试当前已加载凭据，不解除 fencing/HELD，不重新读取配置 | OPERATOR |
 | `/telemetry recover-held [limit]` | 有界复查旧 `http_422`，默认20/最多50；仅安排原字节重试，不表示 stored/applied | OPERATOR |
 
-### HTTP 端点（只读）
-
-默认前缀 `/telemetry`：
+### 本地 HTTP 端点
 
 | 端点 | 说明 | 鉴权 |
 |---|---|---|
-| `GET /telemetry/snapshot` | 最近一次快照（未采集时为 `null`） | 有 |
-| `GET /telemetry/collect` | 触发一次实时采集（可由配置关闭） | 有 |
-| `GET /telemetry/history` | 保留的历史快照 | 有 |
-| `GET /telemetry/compliance` | 不合规引用清单 | 有 |
-| `GET /telemetry/status` | 本地调度器、注册表与 v2 delivery 诊断；无 exporter 字段 | 有 |
-| `GET /telemetry/observations` | 独立非计费观测的有界分页查询 | **始终强制鉴权，无密钥拒绝** |
-| `GET /telemetry/health` | 本地 scheduler 与 v2 runtime 存活诊断，不证明远端 alive/ACK | **无**（探针需要免鉴权） |
+| `GET /telemetry/snapshot` | 最近一次快照（未采集时为 `null`） | 按配置 |
+| `GET /telemetry/collect` | 触发一次实时采集并更新本地快照，可由 `allow_on_demand` 关闭 | 按配置 |
+| `GET /telemetry/history` | 保留的历史快照 | 按配置 |
+| `GET /telemetry/compliance` | 不合规引用清单 | 按配置 |
+| `GET /telemetry/status` | 本地调度器、注册表与 v2 投递诊断 | 按配置 |
+| `GET /telemetry/observations` | 独立非计费观测的有界分页查询 | **始终需要有效密钥** |
+| `GET /telemetry/health` | 本地采集与投递任务探针，详细诊断见 `/status` | **无需密钥** |
 
-> `http_server.enabled = false` 时以上端点**全部返回 404**。
->
-> `/health` 不返回 URL、凭据或错误文案。`ok` 只按当前本地任务判定，
-> 不代表凭据有效、远端 alive 或批次已 stored/applied；详细诊断请用 `/status`。
+核心 `[http_router].api_keys` 非空时，上表五个按配置鉴权的端点自动要求 `X-API-Key`。
+`http_server.require_auth = true` 会强制启用鉴权，核心未配密钥时这五个端点返回 `401`。
+两项均保持默认时，这五个端点无需密钥。
 
-### 鉴权
-
-框架提供 `src.core.utils.security.VerifiedDep`，但它的行为是
-「`[http_router].api_keys` 为空时**拒绝所有请求**」。因此本插件的策略是：
-
-- 核心配置了 `api_keys` → 自动挂载 `VerifiedDep`（鉴权生效）；
-- 插件配置 `http_server.require_auth = true` → 强制挂载
-  （**必须同时在 `core.toml` 配置密钥**，否则端点全部 401，这是有意的 fail-closed）；
-- 两者都没有 → 不挂载，但启动日志会显式告警"当前无鉴权"。
-
-`/health` 始终免鉴权，否则启用鉴权后探针不可用。
+`http_server.enabled = false` 关闭数据端点。通过所需鉴权及参数校验的请求返回 `404`。
+框架生成的 `/telemetry/docs`、`/telemetry/redoc` 和 `/telemetry/openapi.json` 仍可访问。
+详见 [本地 HTTP API](docs/API.md)。
 
 ### 热重载
 
@@ -234,9 +225,8 @@ v2 的同名 `stream_id` 是 Spool 持久传输流 UUID，两者不是同一身�
 3. HTTP 外发使用 `httpx` 自建客户端，框架当前无受治理的插件上报 API。
    默认关闭；未配置端点时不会发出任何网络请求。
 4. CORS 默认关闭，且永不放通 `*`。
-5. 端点默认**无鉴权**（除非核心配了 `api_keys` 或显式 `require_auth=true`）。
-   若需对外暴露，建议：配置 `core.toml` 的 `[http_router].api_keys`，
-   并把 `http_router_host` 保持为 `127.0.0.1`，用反向代理做 TLS 与访问控制。
+5. 普通数据端点默认无需密钥，`/observations` 始终要求密钥。保持 `http_router_host = "127.0.0.1"`。
+   远程访问时先设置核心 `[http_router].api_keys`，再用反向代理为整个遥测路径配置 TLS 和访问控制。
 6. **可靠投递的暂停与背压须明确处理**：401/403 暂停数据与心跳；
    `/telemetry retry-delivery` 仅重试当前凭据，不解除 HELD、注册冲突或 fencing。
    更换 key 后须重载，保留同一 Spool；不要删库或换路径绕过故障。

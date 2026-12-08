@@ -17,55 +17,47 @@
 | 协议 | HTTP/1.1（由框架的 FastAPI 应用承载） |
 | 方法 | 全部为 `GET`；`/collect` 会触发采集和更新本地状态，不是纯读；无配置修改入口 |
 | 挂载前缀 | `http_server.prefix`，默认 `/telemetry` |
-| 监听地址 | 框架 `core.toml` 的 `[http_router] host`，默认 `127.0.0.1` |
+| 监听地址 | 框架 `core.toml` 的 `[http_router].http_router_host`，默认 `127.0.0.1` |
+| 监听端口 | `[http_router].http_router_port`，默认 `8000` |
 | Content-Type | `application/json` |
 | 字符编码 | UTF-8 |
 
-实际 URL = `http://<host>:<port><prefix><endpoint>`。
+核心 `enable_http_router` 默认开启。实际 URL 形如 `http://<host>:<port><prefix><endpoint>`。
 `prefix` 在插件加载时规范化：自动补前导 `/`、去掉尾部 `/`、空值回落 `/telemetry`。
 
 ### 1.2 端点一览
 
 | 端点 | 作用 | 鉴权 |
 |---|---|---|
-| `GET <prefix>/snapshot` | 最近一次遥测快照 | 有 |
-| `GET <prefix>/collect` | 触发一次实时采集并返回 | 有 |
-| `GET <prefix>/history` | 保留的历史快照 | 有 |
-| `GET <prefix>/compliance` | 不合规引用清单 | 有 |
-| `GET <prefix>/status` | 详细运行状态 | 有 |
+| `GET <prefix>/snapshot` | 最近一次遥测快照 | 按下节配置 |
+| `GET <prefix>/collect` | 触发一次实时采集并返回 | 按下节配置 |
+| `GET <prefix>/history` | 保留的历史快照 | 按下节配置 |
+| `GET <prefix>/compliance` | 不合规引用清单 | 按下节配置 |
+| `GET <prefix>/status` | 详细运行状态 | 按下节配置 |
 | `GET <prefix>/observations` | 待确认非计费观测分页 | 始终强制鉴权，无密钥拒绝 |
 | `GET <prefix>/health` | 最小存活探针 | **无** |
 
 ### 1.3 鉴权
 
-除 `/health` 外的端点按下表条件挂载框架的 `src.core.utils.security.VerifiedDep`
-（即 `Depends(get_api_key)`）；启用鉴权时要求请求头携带：
+路由注册时决定是否挂载框架的 `src.core.utils.security.VerifiedDep`。启用鉴权的请求需要携带 `X-API-Key`。
 
-```
-X-API-Key: <你的密钥>
-```
+| 配置 | `/snapshot`、`/collect`、`/history`、`/compliance`、`/status` |
+|---|---|
+| 核心 `[http_router].api_keys` 非空 | 需要有效密钥 |
+| 核心无密钥，插件 `require_auth = true` | 拒绝请求，返回 `401` |
+| 核心无密钥，插件 `require_auth = false`（默认） | 无需密钥，启动日志告警 |
 
-Header 名由框架 `security/__init__.py` 的 `_API_KEY_HEADER_NAME` 决定。
+`/observations` 在上述三种配置下均要求有效密钥。`/health` 和框架生成的
+`/docs`、`/redoc`、`/openapi.json` 路由无需密钥。
 
-**关键行为**：当核心配置 `config/core.toml` 的 `[http_router].api_keys`
-为**空列表**时，框架的 `_validate_api_key` 会**拒绝所有请求**并返回 **401**
-（日志提示「服务未配置 API 密钥」）。提供了密钥但不在列表中则返回 **403**。
-
-因此本插件的挂载策略是：
-
-| 条件 | 是否挂载鉴权 | 结果 |
-|---|---|---|
-| 核心已配 `api_keys` | 是 | 需带 `X-API-Key` |
-| 核心未配 + 插件 `require_auth = true` | 是 | **全部 401**（fail-closed，有意为之） |
-| 核心未配 + 插件 `require_auth = false`（默认） | 否 | 无需密钥；启动日志告警 |
-
-> 配置 `require_auth = true` 前必须先在 `core.toml` 配好 `api_keys`，
-> 否则端点会完全不可用。这是刻意的设计：宁可不服务，也不裸奔。
+请保留 `127.0.0.1` 监听。需要从其他主机访问时，先配置核心密钥，再用启用 TLS 的反向代理限制
+整个路由前缀。普通快照可能包含模型标识、供应商 URL、请求名和聊天流 ID。
+修改插件的 `http_server.require_auth` 后重载插件。修改 `core.toml` 中的 `[http_router].api_keys` 后重启 Neo-MoFox。
 
 ### 1.4 CORS
 
-`http_server.cors_origins` 为空列表（默认）→ **不挂载 CORS 中间件**，
-浏览器跨域请求会被同源策略阻止。非空时仅放通白名单内的 origin。
+`http_server.cors_origins` 为空列表时不挂载 CORS 中间件。浏览器默认无法跨域读取响应，
+但仍可能发送简单 GET 请求，例如触发 `/collect`。配置白名单后仅允许白名单内的来源跨域读取。
 
 > ⚠️ **不要填 `["*"]`**。插件会**丢弃**该项并记录 warning，不会把它传给框架的
 > `CORSMiddleware`；只填 `["*"]` 时等价于不挂载 CORS，不放开任何来源。
@@ -79,9 +71,10 @@ Header 名由框架 `security/__init__.py` 的 `_API_KEY_HEADER_NAME` 决定。
 | 码 | 含义 | 触发条件 |
 |---|---|---|
 | `200` | 成功 | 正常 |
-| `401` | 未授权 | 未提供 `X-API-Key`；或核心 `api_keys` 为空时全部请求 |
-| `403` | 禁止 | 提供了 `X-API-Key` 但不在核心的 `api_keys` 列表中 |
-| `404` | 端点被关闭 | `http_server.enabled = false`（且 Hub 已配置），或前缀不匹配 |
+| `401` | 未授权 | 端点要求鉴权，调用者未提供密钥或核心密钥列表为空 |
+| `403` | 禁止 | 端点要求鉴权，提供的密钥不在已配置的核心密钥列表中 |
+| `404` | 端点未找到或已关闭 | 路径不匹配，或通过所需鉴权及参数校验后命中已关闭的数据端点 |
+| `422` | 参数校验失败 | 请求参数类型不正确，例如 `observations` 的 `limit` 不是整数 |
 
 > 框架 `security/_validate_api_key` 只有 401 与 403 两条分支，**不存在 503**
 > （见 `src/core/utils/security/__init__.py`）。
